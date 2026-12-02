@@ -11,3 +11,6 @@ sysrouter_telemetry.db*
 .ruff_cache/
 .mypy_cache/
 .DS_Store
+.env
+.env.local
+data/

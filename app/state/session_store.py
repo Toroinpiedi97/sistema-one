@@ -67,21 +67,20 @@ class SessionStore:
         if explicit_session_id:
             return f"hdr:{explicit_session_id}"
 
-        # Hash sull'intero system prompt + primi 2 messaggi reali utente (evita collisioni sui prefissi comuni)
+        # Hash sull'intero system prompt + primo messaggio reale utente (stabile dal turno 1 al turno N)
         h = hashlib.blake2b(digest_size=12)
-        human_count = 0
+        found_human = False
         for msg in messages:
             kind = classify_message(msg)
             if kind == TurnKind.SYSTEM:
                 h.update(b"sys:")
                 h.update(extract_message_text(msg).encode("utf-8", "ignore"))
             elif kind == TurnKind.HUMAN_USER:
-                h.update(f"u{human_count}:".encode())
+                h.update(b"u0:")
                 h.update(extract_message_text(msg).encode("utf-8", "ignore"))
-                human_count += 1
-                if human_count >= 2:
-                    break
-        if human_count == 0 and messages:
+                found_human = True
+                break
+        if not found_human and messages:
             h.update(extract_message_text(messages[0]).encode("utf-8", "ignore"))
         return h.hexdigest()
 

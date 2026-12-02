@@ -1,37 +1,74 @@
 # Sistema One — SysRouter v2
 
-**SysRouter v2** è un proxy/router di inferenza LLM locale OpenAI-compatibile progettato per agenti di coding (Cline, Roo Code, Continue, Aider) su hardware con VRAM limitata (es. GPU da 12 GB + CPU moderna).
+**Sistema One** è un motore di routing e proxy OpenAI-compatibile progettato per agenti di coding (Cline, Roo Code, Continue, Aider) su hardware con **VRAM limitata (es. GPU 12 GB)**, capace di funzionare sia **100% locale/open-source** sia in **modalità ibrida** (worker locale + architect cloud a basso costo).
 
-## Caratteristiche principali
+## Architettura dei 3 Tier
 
-- **Sessioni sticky con isteresi**: evita il ping-pong di VRAM tra `worker_fast` e `architect_moe` richiedendo `clean_turns_to_demote` turni puliti consecutivi prima di scendere di tier.
-- **Gestione bidirezionale della VRAM (`ResidencyManager`)**: lock `asyncio.Condition` tier-aware, preflight `num_ctx` via `/api/create` su Ollama e hook configurabili (HTTP o comando) per rilasciare il backend architect.
-- **Modalità Consulto (`ArchitectConsultant`)**: sul trip del circuit-breaker invia al MoE un brief compatto (3–4k token) invece dell'intera conversazione, iniettando la diagnosi solo nell'ultimo turno per preservare la prefix cache.
-- **System 1 a 1 token con logprobs (`System1Classifier`)**: classificatore binario `A`/`B` residente su CPU (`num_gpu: 0`) che calcola $P(B)$ direttamente dai logprobs in pochi millisecondi.
-- **Pruner monotono a epoche (`MonotonicContextPruner`)**: pota solo output di tool obsoleti a scatti discreti (`epoch_stride`), preservando `read_file` e la prefix cache.
-- **Telemetria SQLite WAL + Shadow Mode (`TelemetryDB`)**: etichettatura retroattiva al turno $t+1$ per calibrare `architect_prob_threshold` sui dati reali.
+1. **System 1 (Router ultraveloce, 0 MB VRAM)**:
+   - Default: LLM `0.8B–1.7B` su CPU (`num_gpu: 0`) a **1 solo token (`A`/`B`) con logprobs** (`qwen3.5:0.8b` o `qwen3:1.7b`).
+   - Pluggable: supporto nativo per **Laya** (`engine: "laya"`, non-autoregressivo, addestrabile sui log reali di `sysrouter_telemetry.db`).
+2. **`worker_fast` (80–90% dei turni, 12 GB VRAM)**:
+   - Ollama con preflight automatico `num_ctx: 32768` tramite alias dedicato (`sysrouter-worker:latest`).
+   - Modelli consigliati: **`gemma4:12b`** (Q4 ~8 GB, multimodale), **`ornith-1.5:9b`** (~5.6 GB, agentic coding) o **`mimo-v2.6:9b-q5_k_m`**.
+3. **`architect_moe` (Escalation & Modalità Consulto)**:
+   - **Profilo Locale (`profiles/config.local.yaml`)**: `Qwen3.8-Flash-Next` via Colibri/llama.cpp con **eviction bidirezionale della VRAM** (`ResidencyManager`).
+   - **Profilo Ibrido (`profiles/config.hybrid.yaml`)**: API OpenAI-compatibile (es. OpenRouter → `Claude Sonnet 5.5` / `GPT-6.2 Sol` / `DeepSeek V4-Pro`). Con `is_local: false`, **il worker resta sempre caldo in VRAM** mentre il consulto gira in cloud (~1 centesimo a consulto).
 
-## Setup rapido
+## Funzionalità chiave
 
-### 1. Variabili ambiente Ollama (12 GB VRAM)
+- **Sessioni sticky con isteresi**: evita il ping-pong di VRAM richiedendo `clean_turns_to_demote` turni puliti consecutivi prima di scendere di tier.
+- **Modalità Consulto (`ArchitectConsultant`)**: sul trip del circuit-breaker invia al MoE un brief compatto (3.6k token) invece di tutta la conversazione, iniettando la diagnosi solo nell'ultimo messaggio per preservare la prefix cache.
+- **Pruner monotono a epoche (`MonotonicContextPruner`)**: pota vecchi output tool a scatti discreti (`epoch_stride: 4`), congelando i risultati in cache e **non toccando mai `read_file`**.
+- **Telemetria SQLite WAL + Shadow Mode + Export Laya**: etichettatura retroattiva al turno $t+1$ (`next_turn_repeated_error`) con script di calibrazione automatico.
+
+## Avvio rapido
+
+### 1. Installazione
 
 ```bash
-export OLLAMA_FLASH_ATTENTION=1
-export OLLAMA_KV_CACHE_TYPE=q8_0
-export OLLAMA_CONTEXT_LENGTH=32768
-```
-
-### 2. Installazione e avvio
-
-```bash
-python -m venv .venv
+python3 -m venv .venv
 source .venv/bin/activate
-pip install -e .
-uvicorn app.main:app --host 127.0.0.1 --port 4000
+pip install -e ".[dev]"
 ```
 
-### 3. Calibrazione in 2 giorni (Shadow Mode)
+### 2. Scegli il profilo e avvia
 
-1. Imposta `shadow_mode: true` in `config.yaml` e usa normalmente il tuo agente di coding puntando a `http://127.0.0.1:4000/v1` con modello `sysrouter/auto`.
-2. Dopo 50–100 turni interroga `GET http://127.0.0.1:4000/v1/admin/calibration` (o apri `sysrouter_telemetry.db`) e controlla i valori di `p_architect` sui turni con `next_turn_repeated_error = 1`.
-3. Regola `architect_prob_threshold` in `config.yaml`, imposta `shadow_mode: false` e richiama `POST http://127.0.0.1:4000/v1/admin/reload`.
+**Modalità 100% Locale:**
+```bash
+chmod +x scripts/start.sh
+./scripts/start.sh --profile local
+```
+
+**Modalità Ibrida (Worker locale + Architect cloud):**
+```bash
+cp .env.example .env
+# Inserisci la tua API key in .env
+./scripts/start.sh --profile hybrid
+```
+
+Punta il tuo agente di coding (Cline, Roo Code, Continue, Aider) a:
+- **Base URL**: `http://127.0.0.1:4000/v1`
+- **Model**: `sysrouter/auto` (oppure `sysrouter/fast` / `sysrouter/architect` per forzare manualmente)
+
+### 3. Endpoint di controllo
+
+- `GET /health` — stato backend Ollama, tier residente in VRAM, motore System 1 e sessioni attive.
+- `GET /v1/admin/calibration` — metriche aggregate, fasce `p_architect_buckets` e ultime 15 decisioni.
+- `GET /v1/admin/export-training` — esporta esempi etichettati retroattivamente per Laya.
+- `POST /v1/admin/reload` — ricarica a caldo la configurazione (evicting il vecchio System 1 se cambiato).
+
+### 4. Calibrazione sui dati reali (Shadow Mode)
+
+1. Imposta `shadow_mode: true` (e `store_probe_for_training: true` se vorrai allenare Laya) nel tuo profilo.
+2. Usa normalmente l'agente per 50–100 turni.
+3. Esegui lo script di calibrazione:
+   ```bash
+   python3 scripts/calibrate.py --db sysrouter_telemetry.db --export-laya data/laya_train.jsonl
+   ```
+4. Aggiorna `architect_prob_threshold`, rimetti `shadow_mode: false` e richiama `POST http://127.0.0.1:4000/v1/admin/reload`.
+
+## Test
+
+```bash
+pytest -v
+```

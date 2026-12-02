@@ -5,10 +5,11 @@ import logging
 import shlex
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import Any
 
 import httpx
 
-from app.config import BackendKind, RouterConfig, System1Config, TierConfig
+from app.config import BackendKind, RouterConfig, System1Config, System1Engine, TierConfig
 from app.schemas import TierName
 
 logger = logging.getLogger("sysrouter.residency")
@@ -30,10 +31,10 @@ class ResidencyManager:
 
     async def ensure_ollama_worker_context(self, worker_cfg: TierConfig) -> None:
         """
-        Bug 4 fix: /v1 di Ollama ignora num_ctx. Verifica /api/show e, se configurato
+        Bug 4 fix: /v1 di Ollama ignora num_ctx. Verifica e, se configurato
         un derived_alias con num_ctx, crea/aggiorna il modello locale via /api/create.
         """
-        if worker_cfg.backend != BackendKind.OLLAMA or not worker_cfg.num_ctx:
+        if not worker_cfg.is_local or worker_cfg.backend != BackendKind.OLLAMA or not worker_cfg.num_ctx:
             return
 
         ollama_base = worker_cfg.base_url.removesuffix("/v1").rstrip("/")
@@ -74,6 +75,10 @@ class ResidencyManager:
 
     async def warmup_system1(self, s1: System1Config) -> None:
         if not s1.enabled:
+            return
+        if s1.engine == System1Engine.LAYA:
+            target = s1.laya_endpoint or f"in-process ({s1.laya_model})"
+            logger.info("System 1 configurato con motore Laya: %s", target)
             return
         try:
             resp = await self._client.post(
@@ -148,6 +153,34 @@ class ResidencyManager:
                 logger.warning("CMD release hook architect fallito: %s", exc)
         return False
 
+    async def health_check(self, cfg: RouterConfig) -> dict[str, Any]:
+        """Verifica lo stato di Ollama e dei tier configurati senza bloccare lo streaming."""
+        ollama_base = cfg.residency.ollama_url.removesuffix("/v1").rstrip("/")
+        ollama_ok = False
+        loaded_models: list[str] = []
+        try:
+            ps = await self._client.get(f"{ollama_base}/api/ps", timeout=2.0)
+            if ps.status_code == 200:
+                ollama_ok = True
+                loaded_models = [m.get("name", "") for m in ps.json().get("models", [])]
+        except Exception:
+            pass
+
+        return {
+            "ollama_reachable": ollama_ok,
+            "ollama_loaded_models": loaded_models,
+            "resident_tier": self._resident_tier.value if self._resident_tier else None,
+            "active_local_streams": self._active_users,
+            "tiers": {
+                t.value: {
+                    "model": tc.effective_model,
+                    "backend": tc.backend.value,
+                    "is_local": tc.is_local,
+                }
+                for t, tc in cfg.tiers.items()
+            },
+        }
+
     @asynccontextmanager
     async def acquire_tier(
         self,
@@ -158,10 +191,17 @@ class ResidencyManager:
     ) -> AsyncIterator[bool]:
         """
         Context manager tier-aware:
-        - Concorrenza libera finché le richieste usano il tier già residente.
-        - Cambio tier serializzato: attende fine stream attivi, scarica tier opposto, poi cede il controllo.
+        - Se il tier target è remoto (is_local=False, es. API cloud/OpenRouter), NON tocca la VRAM
+          e lascia il worker locale caldo e concorrente (yield False immediato).
+        - Se il tier target è locale: concorrenza libera sullo stesso tier, cambio tier serializzato
+          con eviction bidirezionale.
         Restituisce True se è avvenuto un cambio di residenza VRAM.
         """
+        target_cfg = cfg.tiers.get(target)
+        if target_cfg is not None and not target_cfg.is_local:
+            yield False
+            return
+
         switched = False
         async with self._cond:
             while self._switching or (
@@ -182,7 +222,12 @@ class ResidencyManager:
                             else cfg.residency.evict_worker_on_architect
                         )
                         worker_cfg = cfg.tiers.get(TierName.WORKER_FAST)
-                        if should_evict and worker_cfg and worker_cfg.backend == BackendKind.OLLAMA:
+                        if (
+                            should_evict
+                            and worker_cfg
+                            and worker_cfg.is_local
+                            and worker_cfg.backend == BackendKind.OLLAMA
+                        ):
                             await self.evict_ollama_model(
                                 cfg.residency.ollama_url,
                                 worker_cfg.effective_model,

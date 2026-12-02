@@ -1,16 +1,22 @@
+# Configurazione predefinita di Sistema One (profilo locale).
+# Vedi anche profiles/config.local.yaml e profiles/config.hybrid.yaml
 host: "127.0.0.1"
 port: 4000
 virtual_model_name: "sysrouter/auto"
 
 # Se true: calcola e logga su SQLite cosa deciderebbe il router, ma esegue su worker_fast
 shadow_mode: false
-
 sqlite_path: "sysrouter_telemetry.db"
+# Se true: salva uno snippet del turno per esportare dataset di training per Laya
+store_probe_for_training: false
 
 system1:
   enabled: true
+  engine: "ollama_logprobs"          # Opzioni: "ollama_logprobs" | "laya"
   base_url: "http://127.0.0.1:11434"
-  model: "qwen3:1.7b"
+  model: "qwen3.5:0.8b"              # Alternativa: "qwen3:1.7b"
+  laya_endpoint: null
+  laya_model: "convaiinnovations/laya-typed-decisions"
   timeout_s: 3.0
   keep_alive: -1
   num_gpu: 0                         # 0 = gira su CPU (zero contesa VRAM con 5070 Ti); -1 = GPU
@@ -66,8 +72,9 @@ architect_keywords:
 tiers:
   worker_fast:
     backend: "ollama"
+    is_local: true
     base_url: "http://127.0.0.1:11434/v1"
-    model: "mimo-v2.6:9b-q5_k_m"     # Q5/Q4 lascia spazio reale alla KV cache su 12 GB
+    model: "gemma4:12b"              # Alternative 12GB VRAM: "ornith-1.5:9b", "mimo-v2.6:9b-q5_k_m"
     derived_alias: "sysrouter-worker:latest"
     num_ctx: 32768
     api_key: "ollama"
@@ -75,6 +82,7 @@ tiers:
 
   architect_moe:
     backend: "openai_compat"
+    is_local: true                   # Metti false se usi un'API cloud (evita lo swap VRAM!)
     base_url: "http://127.0.0.1:8000/v1"
     model: "Qwen3.8-Flash-Next"
     api_key: "colibri"

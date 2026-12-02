@@ -1,0 +1,91 @@
+# =============================================================================
+# Sistema One — Profilo 100% LOCALE / OPEN-SOURCE (12 GB VRAM + CPU/RAM)
+# =============================================================================
+host: "127.0.0.1"
+port: 4000
+virtual_model_name: "sysrouter/auto"
+
+# Metti true per i primi 2 giorni di calibrazione su dati reali
+shadow_mode: false
+sqlite_path: "sysrouter_telemetry.db"
+# Metti true se vuoi salvare gli snippet per ri-addestrare Laya in futuro
+store_probe_for_training: false
+
+system1:
+  enabled: true
+  engine: "ollama_logprobs"          # Opzioni: "ollama_logprobs" | "laya"
+  base_url: "http://127.0.0.1:11434"
+  model: "qwen3.5:0.8b"              # Alternativa: "qwen3:1.7b" o "gemma4:e2b"
+  laya_endpoint: null                # Es. "http://127.0.0.1:8100/predict" oppure null (in-process)
+  laya_model: "convaiinnovations/laya-typed-decisions"
+  timeout_s: 3.0
+  keep_alive: -1
+  num_gpu: 0                         # 0 = gira 100% su CPU (zero contesa VRAM con la GPU)
+  num_ctx: 2048
+  architect_prob_threshold: 0.65     # Calibrabile via scripts/calibrate.py
+
+residency:
+  evict_worker_on_architect: true
+  evict_worker_on_consult: true
+  ollama_url: "http://127.0.0.1:11434"
+  architect_release_url: null        # Es. "http://127.0.0.1:8000/v1/admin/unload"
+  architect_release_cmd: null        # Es. "coli unload"
+  evict_verify_timeout_s: 4.0
+
+session:
+  max_sessions: 256
+  ttl_s: 7200.0
+  failure_threshold: 2
+  clean_turns_to_demote: 3
+  error_patterns:
+    - "Traceback \\(most recent call last\\)"
+    - "error\\[E\\d{4}\\]"
+    - "TS\\d{4}:"
+    - "(?i)(assertionerror|segmentation fault|panic:|race condition|deadlock|syntaxerror)"
+    - "(?m)^FAILED\\s+"
+    - "(?i)exit code:\\s*[1-9]\\d*"
+
+consult:
+  enabled: true
+  max_brief_tokens: 3600
+  max_advice_tokens: 550
+  timeout_s: 180.0
+
+pruning:
+  enabled: true
+  keep_recent_turns: 6
+  epoch_stride: 4
+  min_tokens_to_prune: 350
+  never_prune_file_reads: true
+
+architect_keywords:
+  - "architettura"
+  - "architecture"
+  - "race condition"
+  - "deadlock"
+  - "threat model"
+  - "security audit"
+  - "migrazione database"
+  - "refactor multi-file"
+  - "memory leak"
+
+tiers:
+  worker_fast:
+    backend: "ollama"
+    is_local: true
+    base_url: "http://127.0.0.1:11434/v1"
+    # Migliori pick 12 GB VRAM: "gemma4:12b" (Q4 ~8GB), "ornith-1.5:9b" (~5.6GB), "mimo-v2.6:9b-q5_k_m"
+    model: "gemma4:12b"
+    derived_alias: "sysrouter-worker:latest"
+    num_ctx: 32768
+    api_key: "ollama"
+    timeout_s: 120.0
+
+  architect_moe:
+    backend: "openai_compat"
+    is_local: true
+    base_url: "http://127.0.0.1:8000/v1"
+    # Migliori pick locali: "Qwen3.8-Flash-Next" (Colibri/llama.cpp) o "Qwen3.8-27B"
+    model: "Qwen3.8-Flash-Next"
+    api_key: "colibri"
+    timeout_s: 600.0

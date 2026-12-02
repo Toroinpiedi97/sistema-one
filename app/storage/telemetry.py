@@ -45,10 +45,18 @@ class TelemetryDB:
                     outcome_status TEXT NOT NULL DEFAULT 'pending',
                     next_turn_had_error INTEGER,
                     next_turn_repeated_error INTEGER,
-                    reason TEXT NOT NULL
+                    reason TEXT NOT NULL,
+                    probe_snippet TEXT
                 );
                 """
             )
+            # Migrazione leggera per database esistenti creati prima di probe_snippet
+            cols = {
+                row["name"]
+                for row in self._conn.execute("PRAGMA table_info(routing_events);").fetchall()
+            }
+            if "probe_snippet" not in cols:
+                self._conn.execute("ALTER TABLE routing_events ADD COLUMN probe_snippet TEXT;")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);"
             )
@@ -61,6 +69,7 @@ class TelemetryDB:
         decision: RouteDecision,
         prompt_tokens_est: int,
         had_input_error: bool,
+        probe_snippet: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
@@ -68,8 +77,8 @@ class TelemetryDB:
                 INSERT INTO routing_events (
                     request_id, ts, session_key, decided_tier, executed_tier, mode, source,
                     shadow_active, p_architect, router_latency_ms, consult_latency_ms,
-                    prompt_tokens_est, pruned_tokens, vram_switched, had_input_error, reason
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    prompt_tokens_est, pruned_tokens, vram_switched, had_input_error, reason, probe_snippet
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -88,6 +97,7 @@ class TelemetryDB:
                     int(decision.vram_switched),
                     int(had_input_error),
                     decision.reason[:200],
+                    probe_snippet[:1200] if probe_snippet else None,
                 ),
             )
             self._conn.commit()
@@ -99,6 +109,7 @@ class TelemetryDB:
         decision: RouteDecision,
         prompt_tokens_est: int,
         had_input_error: bool,
+        probe_snippet: str | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._insert_sync,
@@ -107,6 +118,7 @@ class TelemetryDB:
             decision,
             prompt_tokens_est,
             had_input_error,
+            probe_snippet,
         )
 
     def _finish_sync(
@@ -194,6 +206,28 @@ class TelemetryDB:
                 """
             ).fetchall()
 
+            buckets = self._conn.execute(
+                """
+                SELECT
+                    CASE
+                        WHEN p_architect < 0.2 THEN '0.0-0.2'
+                        WHEN p_architect < 0.4 THEN '0.2-0.4'
+                        WHEN p_architect < 0.5 THEN '0.4-0.5'
+                        WHEN p_architect < 0.6 THEN '0.5-0.6'
+                        WHEN p_architect < 0.7 THEN '0.6-0.7'
+                        WHEN p_architect < 0.8 THEN '0.7-0.8'
+                        ELSE '0.8-1.0'
+                    END AS p_bucket,
+                    COUNT(*) AS n,
+                    ROUND(AVG(next_turn_had_error), 3) AS next_error_rate,
+                    ROUND(AVG(next_turn_repeated_error), 3) AS repeat_error_rate
+                FROM routing_events
+                WHERE p_architect IS NOT NULL AND next_turn_repeated_error IS NOT NULL
+                GROUP BY p_bucket
+                ORDER BY p_bucket ASC
+                """
+            ).fetchall()
+
             recent = self._conn.execute(
                 """
                 SELECT request_id, decided_tier, executed_tier, mode, source, p_architect,
@@ -205,11 +239,31 @@ class TelemetryDB:
 
         return {
             "summary_by_tier": [dict(r) for r in rows],
+            "p_architect_buckets": [dict(r) for r in buckets],
             "recent_decisions": [dict(r) for r in recent],
         }
 
     async def get_calibration_report(self) -> dict[str, Any]:
         return await asyncio.to_thread(self._calibration_sync)
+
+    def _export_labeled_sync(self, limit: int) -> list[dict[str, Any]]:
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT request_id, ts, decided_tier, executed_tier, source, p_architect,
+                       had_input_error, next_turn_had_error, next_turn_repeated_error,
+                       prompt_tokens_est, probe_snippet, reason
+                FROM routing_events
+                WHERE next_turn_repeated_error IS NOT NULL
+                ORDER BY ts DESC
+                LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+    async def export_labeled_samples(self, limit: int = 500) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(self._export_labeled_sync, limit)
 
     def close(self) -> None:
         with self._lock:

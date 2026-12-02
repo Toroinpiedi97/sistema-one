@@ -1,17 +1,44 @@
 from __future__ import annotations
 
+import os
+import re
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 import yaml
 from pydantic import BaseModel, Field
 
 from app.schemas import TierName
 
+_ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-(.*?))?\}")
+
+
+def _expand_env_vars(value: Any) -> Any:
+    """Espande ricorsivamente ${VAR} e ${VAR:-default} nei valori stringa della config."""
+    if isinstance(value, str):
+        def _repl(match: re.Match[str]) -> str:
+            var_name, default = match.group(1), match.group(2)
+            env_val = os.getenv(var_name)
+            if env_val is not None:
+                return env_val
+            return default if default is not None else ""
+        return _ENV_VAR_PATTERN.sub(_repl, value)
+    if isinstance(value, list):
+        return [_expand_env_vars(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _expand_env_vars(v) for k, v in value.items()}
+    return value
+
 
 class BackendKind(StrEnum):
     OLLAMA = "ollama"
     OPENAI_COMPAT = "openai_compat"
+
+
+class System1Engine(StrEnum):
+    OLLAMA_LOGPROBS = "ollama_logprobs"
+    LAYA = "laya"
 
 
 class TierConfig(BaseModel):
@@ -22,6 +49,8 @@ class TierConfig(BaseModel):
     num_ctx: int | None = None
     api_key: str = "local"
     timeout_s: float = 120.0
+    is_local: bool = True
+    extra_headers: dict[str, str] = Field(default_factory=dict)
 
     @property
     def effective_model(self) -> str:
@@ -30,8 +59,11 @@ class TierConfig(BaseModel):
 
 class System1Config(BaseModel):
     enabled: bool = True
+    engine: System1Engine = System1Engine.OLLAMA_LOGPROBS
     base_url: str = "http://127.0.0.1:11434"
-    model: str = "qwen3:1.7b"
+    model: str = "qwen3.5:0.8b"
+    laya_endpoint: str | None = None
+    laya_model: str = "convaiinnovations/laya-typed-decisions"
     timeout_s: float = 3.0
     keep_alive: int | str = -1
     num_gpu: int = 0
@@ -77,6 +109,7 @@ class RouterConfig(BaseModel):
     virtual_model_name: str = "sysrouter/auto"
     shadow_mode: bool = False
     sqlite_path: str = "sysrouter_telemetry.db"
+    store_probe_for_training: bool = False
     system1: System1Config = Field(default_factory=System1Config)
     residency: ResidencyConfig = Field(default_factory=ResidencyConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
@@ -87,9 +120,14 @@ class RouterConfig(BaseModel):
 
 
 class ConfigManager:
-    def __init__(self, path: str | Path = "config.yaml") -> None:
-        self._path = Path(path)
+    def __init__(self, path: str | Path | None = None) -> None:
+        resolved = path or os.getenv("SYSROUTER_CONFIG", "config.yaml")
+        self._path = Path(resolved)
         self._config: RouterConfig = self._load()
+
+    @property
+    def path(self) -> Path:
+        return self._path
 
     @property
     def current(self) -> RouterConfig:
@@ -97,7 +135,8 @@ class ConfigManager:
 
     def _load(self) -> RouterConfig:
         raw = yaml.safe_load(self._path.read_text(encoding="utf-8"))
-        return RouterConfig.model_validate(raw)
+        expanded = _expand_env_vars(raw)
+        return RouterConfig.model_validate(expanded)
 
     def reload(self) -> tuple[RouterConfig, RouterConfig]:
         old = self._config

@@ -7,10 +7,10 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Query
 
 from app.backends.proxy import InferenceProxy, UpstreamStatusError
-from app.config import ConfigManager
+from app.config import ConfigManager, System1Engine
 from app.router.consult import ArchitectConsultant
 from app.router.heuristics import evaluate_tier0
 from app.router.inspector import is_sidecar_request
@@ -33,7 +33,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sysrouter")
 
-cfg_manager = ConfigManager("config.yaml")
+cfg_manager = ConfigManager()
 sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
@@ -60,9 +60,11 @@ async def lifespan(_: FastAPI):
     await residency.warmup_system1(cfg.system1)
 
     logger.info(
-        "SysRouter v2 attivo su http://%s:%d/v1 (shadow_mode=%s)",
+        "Sistema One (SysRouter v2) attivo su http://%s:%d/v1 | config=%s | s1=%s | shadow_mode=%s",
         cfg.host,
         cfg.port,
+        cfg_manager.path,
+        cfg.system1.engine.value,
         cfg.shadow_mode,
     )
     yield
@@ -70,7 +72,22 @@ async def lifespan(_: FastAPI):
     telemetry.close()
 
 
-app = FastAPI(title="SysRouter v2 — Session-Aware Local Inference Engine", lifespan=lifespan)
+app = FastAPI(title="Sistema One — Session-Aware Local & Hybrid Inference Engine", lifespan=lifespan)
+
+
+@app.get("/health")
+async def health() -> dict[str, Any]:
+    cfg = cfg_manager.current
+    res_status = await residency.health_check(cfg)
+    return {
+        "status": "ok",
+        "config_path": str(cfg_manager.path),
+        "shadow_mode": cfg.shadow_mode,
+        "system1_engine": cfg.system1.engine.value,
+        "system1_enabled": cfg.system1.enabled,
+        "sessions": sessions.snapshot_stats(),
+        **res_status,
+    }
 
 
 @app.get("/v1/models")
@@ -79,7 +96,7 @@ async def list_models() -> dict[str, Any]:
     ids = [cfg_manager.current.virtual_model_name, "sysrouter/fast", "sysrouter/architect"]
     return {
         "object": "list",
-        "data": [{"id": mid, "object": "model", "created": now, "owned_by": "sysrouter-v2"} for mid in ids],
+        "data": [{"id": mid, "object": "model", "created": now, "owned_by": "sistema-one"} for mid in ids],
     }
 
 
@@ -94,6 +111,7 @@ async def chat_completions(
 
     # Richieste sidecar bypassano session store e labeling retroattivo
     sidecar = is_sidecar_request(req)
+    probe_snippet: str | None = None
     if sidecar:
         session_key = "sidecar"
         obs_had_error = False
@@ -115,6 +133,9 @@ async def chat_completions(
         decision = evaluate_tier0(req, cfg, obs)
         if decision is None:
             decision = await system1.classify(req, cfg.system1)
+
+        if cfg.store_probe_for_training:
+            probe_snippet = system1.build_probe(req)
 
         # Shadow mode: registra la decisione reale ma forza l'esecuzione su worker_fast (salvo override manuali)
         if cfg.shadow_mode and decision.source != RoutingSource.MANUAL_OVERRIDE:
@@ -154,6 +175,7 @@ async def chat_completions(
             cfg=cfg,
             prompt_tokens_est=prompt_tokens,
             had_input_error=obs_had_error,
+            probe_snippet=probe_snippet,
         )
     except UpstreamStatusError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.body) from exc
@@ -167,8 +189,19 @@ async def get_calibration() -> dict[str, Any]:
     return {
         "resident_tier": residency.resident_tier.value if residency.resident_tier else None,
         "shadow_mode": cfg_manager.current.shadow_mode,
+        "system1_engine": cfg_manager.current.system1.engine.value,
         "sessions": sessions.snapshot_stats(),
         **report,
+    }
+
+
+@app.get("/v1/admin/export-training")
+async def export_training(limit: int = Query(default=500, ge=1, le=5000)) -> dict[str, Any]:
+    """Esporta campioni etichettati retroattivamente per calibrare soglie o addestrare Laya."""
+    samples = await telemetry.export_labeled_samples(limit=limit)
+    return {
+        "count": len(samples),
+        "samples": samples,
     }
 
 
@@ -177,9 +210,15 @@ async def reload_config() -> dict[str, Any]:
     old_cfg, new_cfg = cfg_manager.reload()
     sessions.update_config(new_cfg.session)
 
-    # Bug 9 fix: scarica il vecchio modello di System 1 se è cambiato o è stato disabilitato
-    if old_cfg.system1.enabled and (
-        not new_cfg.system1.enabled or old_cfg.system1.model != new_cfg.system1.model
+    # Bug 9 fix: scarica il vecchio modello Ollama di System 1 se è cambiato o è stato disabilitato
+    if (
+        old_cfg.system1.enabled
+        and old_cfg.system1.engine == System1Engine.OLLAMA_LOGPROBS
+        and (
+            not new_cfg.system1.enabled
+            or new_cfg.system1.engine != System1Engine.OLLAMA_LOGPROBS
+            or old_cfg.system1.model != new_cfg.system1.model
+        )
     ):
         await residency.evict_ollama_model(old_cfg.system1.base_url, old_cfg.system1.model)
 
@@ -190,7 +229,9 @@ async def reload_config() -> dict[str, Any]:
 
     return {
         "status": "reloaded",
+        "config_path": str(cfg_manager.path),
         "shadow_mode": new_cfg.shadow_mode,
+        "system1_engine": new_cfg.system1.engine.value,
         "system1": new_cfg.system1.model,
         "worker": new_cfg.tiers[TierName.WORKER_FAST].effective_model,
     }

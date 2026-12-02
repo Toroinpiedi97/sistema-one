@@ -1,0 +1,94 @@
+# =============================================================================
+# Sistema One — Profilo IBRIDO "Smart Budget"
+# System 1 (CPU locale) + Worker (GPU 12 GB locale) + Architect (API Cloud)
+#
+# Vantaggio chiave: is_local: false su architect_moe -> ResidencyManager NON
+# scarica mai il worker dalla VRAM durante i consulti/escalation cloud!
+# =============================================================================
+host: "127.0.0.1"
+port: 4000
+virtual_model_name: "sysrouter/auto"
+
+shadow_mode: false
+sqlite_path: "sysrouter_telemetry.db"
+store_probe_for_training: false
+
+system1:
+  enabled: true
+  engine: "ollama_logprobs"          # Passa a "laya" dopo aver raccolto 150-300 turni reali
+  base_url: "http://127.0.0.1:11434"
+  model: "qwen3.5:0.8b"
+  timeout_s: 3.0
+  keep_alive: -1
+  num_gpu: 0                         # 100% su CPU, 0 MB VRAM
+  num_ctx: 2048
+  architect_prob_threshold: 0.65
+
+residency:
+  # Ignorati automaticamente quando architect_moe ha is_local: false
+  evict_worker_on_architect: false
+  evict_worker_on_consult: false
+  ollama_url: "http://127.0.0.1:11434"
+  architect_release_url: null
+  architect_release_cmd: null
+  evict_verify_timeout_s: 4.0
+
+session:
+  max_sessions: 256
+  ttl_s: 7200.0
+  failure_threshold: 2
+  clean_turns_to_demote: 3
+  error_patterns:
+    - "Traceback \\(most recent call last\\)"
+    - "error\\[E\\d{4}\\]"
+    - "TS\\d{4}:"
+    - "(?i)(assertionerror|segmentation fault|panic:|race condition|deadlock|syntaxerror)"
+    - "(?m)^FAILED\\s+"
+    - "(?i)exit code:\\s*[1-9]\\d*"
+
+consult:
+  enabled: true
+  max_brief_tokens: 3600
+  max_advice_tokens: 550
+  timeout_s: 90.0
+
+pruning:
+  enabled: true
+  keep_recent_turns: 6
+  epoch_stride: 4
+  min_tokens_to_prune: 350
+  never_prune_file_reads: true
+
+architect_keywords:
+  - "architettura"
+  - "architecture"
+  - "race condition"
+  - "deadlock"
+  - "threat model"
+  - "security audit"
+  - "migrazione database"
+  - "refactor multi-file"
+  - "memory leak"
+
+tiers:
+  worker_fast:
+    backend: "ollama"
+    is_local: true
+    base_url: "http://127.0.0.1:11434/v1"
+    model: "gemma4:12b"
+    derived_alias: "sysrouter-worker:latest"
+    num_ctx: 32768
+    api_key: "ollama"
+    timeout_s: 120.0
+
+  architect_moe:
+    backend: "openai_compat"
+    is_local: false
+    # Default: OpenRouter (supporta Claude Sonnet 5.5, GPT-6.2 Sol, DeepSeek V4-Pro, ecc.)
+    base_url: "${ARCHITECT_BASE_URL:-https://openrouter.ai/api/v1}"
+    model: "${ARCHITECT_MODEL:-anthropic/claude-sonnet-5.5}"
+    api_key: "${ARCHITECT_API_KEY}"
+    timeout_s: 120.0
+    extra_headers:
+      HTTP-Referer: "http://localhost:4000"
+      X-Title: "Sistema One"

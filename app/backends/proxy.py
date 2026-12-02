@@ -82,6 +82,7 @@ class InferenceProxy:
         cfg: RouterConfig,
         prompt_tokens_est: int,
         had_input_error: bool,
+        probe_snippet: str | None = None,
     ) -> StreamingResponse | JSONResponse:
         # 1. Potatura monotona prefix-cache safe
         messages, pruned_tokens = self._pruner.apply(session_key, req.messages, cfg.pruning)
@@ -111,6 +112,7 @@ class InferenceProxy:
             decision=decision,
             prompt_tokens_est=prompt_tokens_est,
             had_input_error=had_input_error,
+            probe_snippet=probe_snippet,
         )
 
         # 3. Esecuzione sul tier scelto con fallback automatico su 5xx / timeout / connect error
@@ -154,6 +156,7 @@ class InferenceProxy:
         headers = {
             "Authorization": f"Bearer {tier_cfg.api_key}",
             "Content-Type": "application/json",
+            **tier_cfg.extra_headers,
         }
         timeout = httpx.Timeout(connect=5.0, read=tier_cfg.timeout_s, write=30.0, pool=10.0)
         t_start = time.perf_counter()

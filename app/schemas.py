@@ -29,6 +29,7 @@ class RoutingSource(StrEnum):
     CIRCUIT_BREAKER_ESCALATE = "circuit_breaker_escalate"
     HEURISTIC_FASTPATH = "heuristic_fastpath"
     SYSTEM1_LOGPROB = "system1_logprob"
+    SYSTEM1_LAYA = "system1_laya"
     FALLBACK_SAFE = "fallback_safe"
 
 

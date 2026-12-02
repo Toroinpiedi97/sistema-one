@@ -84,6 +84,7 @@ class ArchitectConsultant:
         headers = {
             "Authorization": f"Bearer {architect_cfg.api_key}",
             "Content-Type": "application/json",
+            **architect_cfg.extra_headers,
         }
 
         try:
