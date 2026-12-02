@@ -11,11 +11,13 @@ from typing import Any
 import httpx
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.config import RouterConfig, TierConfig
+from app.config import RouterConfig, ThinkingParamMode, TierConfig
 from app.router.consult import ArchitectConsultant
 from app.router.pruner import MonotonicContextPruner
+from app.router.tool_trimmer import CacheSafeToolTrimmer
 from app.schemas import (
     ChatCompletionRequest,
+    ComplexityClass,
     ExecutionMode,
     RouteDecision,
     TierName,
@@ -42,12 +44,14 @@ class InferenceProxy:
         pruner: MonotonicContextPruner,
         consultant: ArchitectConsultant,
         telemetry: TelemetryDB,
+        tool_trimmer: CacheSafeToolTrimmer | None = None,
     ) -> None:
         self._client = client
         self._residency = residency
         self._pruner = pruner
         self._consultant = consultant
         self._telemetry = telemetry
+        self._tool_trimmer = tool_trimmer or CacheSafeToolTrimmer()
 
     def _build_headers(
         self,
@@ -65,6 +69,13 @@ class InferenceProxy:
             "X-SysRouter-Source": decision.source.value,
             "X-SysRouter-Shadow": str(decision.shadow_active).lower(),
             "X-SysRouter-P-Arch": f"{decision.p_architect:.3f}" if decision.p_architect is not None else "na",
+            "X-SysRouter-Complexity": decision.complexity.value,
+            "X-SysRouter-Tool-Profile": decision.tool_profile.value,
+            "X-SysRouter-Saved-Tool-Tokens": str(decision.saved_tool_tokens),
+            "X-SysRouter-Pruning-Level": decision.pruning_level.value,
+            "X-SysRouter-Thinking": str(decision.thinking_enabled).lower(),
+            "X-SysRouter-Max-Tokens-Cap": str(decision.max_tokens_cap or "none"),
+            "X-SysRouter-Abstained": str(decision.abstained).lower(),
             "X-SysRouter-Latency-Ms": f"{decision.router_latency_ms:.1f}",
             "X-SysRouter-Consult-Ms": f"{decision.consult_latency_ms:.1f}",
             "X-SysRouter-Pruned-Tokens": str(decision.pruned_tokens),
@@ -72,6 +83,30 @@ class InferenceProxy:
             "X-SysRouter-Fallback": str(fallback_used).lower(),
             "X-SysRouter-Reason": sanitize_header_value(decision.reason, 120),
         }
+
+    def _apply_budget_and_thinking(
+        self,
+        payload: dict[str, Any],
+        decision: RouteDecision,
+        tier_cfg: TierConfig,
+    ) -> None:
+        """Applica cap adattivo max_tokens e controllo thinking senza rompere backend stretti."""
+        if decision.max_tokens_cap is not None:
+            existing = payload.get("max_tokens")
+            if isinstance(existing, int) and existing > 0:
+                payload["max_tokens"] = min(existing, decision.max_tokens_cap)
+            else:
+                payload["max_tokens"] = decision.max_tokens_cap
+
+        if tier_cfg.thinking_param_mode == ThinkingParamMode.OLLAMA_THINK:
+            payload["think"] = decision.thinking_enabled
+        elif tier_cfg.thinking_param_mode == ThinkingParamMode.REASONING_EFFORT:
+            if not decision.thinking_enabled:
+                payload["reasoning_effort"] = "none"
+            elif decision.complexity == ComplexityClass.WORKER_THINK:
+                payload["reasoning_effort"] = "low"
+            else:
+                payload["reasoning_effort"] = "high"
 
     async def execute(
         self,
@@ -84,11 +119,24 @@ class InferenceProxy:
         had_input_error: bool,
         probe_snippet: str | None = None,
     ) -> StreamingResponse | JSONResponse:
-        # 1. Potatura monotona prefix-cache safe
-        messages, pruned_tokens = self._pruner.apply(session_key, req.messages, cfg.pruning)
+        # 1. Potatura monotona prefix-cache safe (livello deciso da Laya)
+        messages, pruned_tokens = self._pruner.apply(
+            session_key,
+            req.messages,
+            cfg.pruning,
+            level=decision.pruning_level,
+        )
         decision.pruned_tokens = pruned_tokens
 
-        # 2. Modalità Consulto (solo se non in shadow mode): breve giro su MoE -> iniezione su worker
+        # 2. Taglio cache-safe degli schemi Tool (risparmia 3-8k token in input)
+        trimmed_tools, saved_tool_tokens = self._tool_trimmer.apply(
+            req.tools,
+            decision.tool_profile,
+            cfg.tool_trimming,
+        )
+        decision.saved_tool_tokens = saved_tool_tokens
+
+        # 3. Modalità Consulto (solo se non in shadow mode): breve giro su MoE -> iniezione su worker
         if (
             decision.mode == ExecutionMode.CONSULT_THEN_WORKER
             and not decision.shadow_active
@@ -115,11 +163,11 @@ class InferenceProxy:
             probe_snippet=probe_snippet,
         )
 
-        # 3. Esecuzione sul tier scelto con fallback automatico su 5xx / timeout / connect error
+        # 4. Esecuzione sul tier scelto con fallback automatico su 5xx / timeout / connect error
         target_tier = decision.executed_tier
         try:
             return await self._dispatch_with_residency(
-                request_id, req, messages, target_tier, decision, cfg, fallback_used=False
+                request_id, req, messages, trimmed_tools, target_tier, decision, cfg, fallback_used=False
             )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError, UpstreamStatusError) as exc:
             is_retryable_status = not isinstance(exc, UpstreamStatusError) or exc.status_code >= 500
@@ -132,7 +180,7 @@ class InferenceProxy:
                 decision.executed_tier = TierName.WORKER_FAST
                 decision.reason = f"Fallback({type(exc).__name__}): {decision.reason}"
                 return await self._dispatch_with_residency(
-                    request_id, req, messages, TierName.WORKER_FAST, decision, cfg, fallback_used=True
+                    request_id, req, messages, trimmed_tools, TierName.WORKER_FAST, decision, cfg, fallback_used=True
                 )
             await self._telemetry.record_finish(request_id, "upstream_error", None, 0.0, False, target_tier.value)
             raise
@@ -142,6 +190,7 @@ class InferenceProxy:
         request_id: str,
         req: ChatCompletionRequest,
         messages: list[dict[str, Any]],
+        trimmed_tools: list[dict[str, Any]] | None,
         tier: TierName,
         decision: RouteDecision,
         cfg: RouterConfig,
@@ -151,6 +200,14 @@ class InferenceProxy:
         payload = req.model_dump(exclude_none=True)
         payload["messages"] = messages
         payload["model"] = tier_cfg.effective_model
+
+        if trimmed_tools is None:
+            payload.pop("tools", None)
+            payload.pop("tool_choice", None)
+        else:
+            payload["tools"] = trimmed_tools
+
+        self._apply_budget_and_thinking(payload, decision, tier_cfg)
 
         url = f"{tier_cfg.base_url.rstrip('/')}/chat/completions"
         headers = {

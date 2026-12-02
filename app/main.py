@@ -16,12 +16,14 @@ from app.router.heuristics import evaluate_tier0
 from app.router.inspector import is_sidecar_request
 from app.router.pruner import MonotonicContextPruner
 from app.router.system1 import System1Classifier
+from app.router.tool_trimmer import CacheSafeToolTrimmer
 from app.schemas import (
     ChatCompletionRequest,
     ExecutionMode,
     RoutingSource,
     TierName,
     estimate_conversation_tokens,
+    estimate_tools_tokens,
 )
 from app.state.residency import ResidencyManager
 from app.state.session_store import SessionStore
@@ -36,6 +38,7 @@ logger = logging.getLogger("sysrouter")
 cfg_manager = ConfigManager()
 sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
+tool_trimmer = CacheSafeToolTrimmer()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
 
 http_client: httpx.AsyncClient
@@ -52,7 +55,7 @@ async def lifespan(_: FastAPI):
     residency = ResidencyManager(http_client)
     system1 = System1Classifier(http_client)
     consultant = ArchitectConsultant(http_client)
-    proxy = InferenceProxy(http_client, residency, pruner, consultant, telemetry)
+    proxy = InferenceProxy(http_client, residency, pruner, consultant, telemetry, tool_trimmer=tool_trimmer)
 
     cfg = cfg_manager.current
     if TierName.WORKER_FAST in cfg.tiers:
@@ -60,19 +63,20 @@ async def lifespan(_: FastAPI):
     await residency.warmup_system1(cfg.system1)
 
     logger.info(
-        "Sistema One (SysRouter v2) attivo su http://%s:%d/v1 | config=%s | s1=%s | shadow_mode=%s",
+        "Sistema One attivo su http://%s:%d/v1 | config=%s | s1=%s | shadow_mode=%s | tool_trim=%s",
         cfg.host,
         cfg.port,
         cfg_manager.path,
         cfg.system1.engine.value,
         cfg.shadow_mode,
+        cfg.tool_trimming.enabled,
     )
     yield
     await http_client.aclose()
     telemetry.close()
 
 
-app = FastAPI(title="Sistema One — Session-Aware Local & Hybrid Inference Engine", lifespan=lifespan)
+app = FastAPI(title="Sistema One — Laya Multi-Decision Local Inference Engine", lifespan=lifespan)
 
 
 @app.get("/health")
@@ -85,6 +89,8 @@ async def health() -> dict[str, Any]:
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
         "system1_enabled": cfg.system1.enabled,
+        "tool_trimming_enabled": cfg.tool_trimming.enabled,
+        "output_budget_enabled": cfg.output_budget.enabled,
         "sessions": sessions.snapshot_stats(),
         **res_status,
     }
@@ -107,7 +113,7 @@ async def chat_completions(
 ):
     cfg = cfg_manager.current
     request_id = uuid.uuid4().hex[:16]
-    prompt_tokens = estimate_conversation_tokens(req.messages)
+    prompt_tokens = estimate_conversation_tokens(req.messages) + estimate_tools_tokens(req.tools)
 
     # Richieste sidecar bypassano session store e labeling retroattivo
     sidecar = is_sidecar_request(req)
@@ -132,7 +138,16 @@ async def chat_completions(
 
         decision = evaluate_tier0(req, cfg, obs)
         if decision is None:
-            decision = await system1.classify(req, cfg.system1)
+            decision = await system1.classify(req, cfg, obs=obs)
+
+        # Risoluzione cache-safe del profilo tool (evita flip-flop mid-session che rompono la KV cache)
+        decision.tool_profile = tool_trimmer.resolve_effective_profile(
+            requested_profile=decision.tool_profile,
+            locked_profile=obs.locked_tool_profile,
+            messages=req.messages,
+            cfg=cfg.tool_trimming,
+        )
+        sessions.lock_tool_profile(session_key, decision.tool_profile)
 
         if cfg.store_probe_for_training:
             probe_snippet = system1.build_probe(req)
@@ -156,11 +171,14 @@ async def chat_completions(
         )
 
     logger.info(
-        "REQ=%s | dec=%-13s exec=%-13s mode=%-19s src=%-24s | %.1fms | %s",
+        "REQ=%s | dec=%-13s exec=%-13s mode=%-19s cmp=%-12s tools=%-4s think=%-5s src=%-22s | %.1fms | %s",
         request_id[:8],
         decision.decided_tier.value,
         decision.executed_tier.value,
         decision.mode.value,
+        decision.complexity.value,
+        decision.tool_profile.value,
+        str(decision.thinking_enabled).lower(),
         decision.source.value,
         decision.router_latency_ms,
         decision.reason,
@@ -185,11 +203,14 @@ async def chat_completions(
 
 @app.get("/v1/admin/calibration")
 async def get_calibration() -> dict[str, Any]:
-    report = await telemetry.get_calibration_report()
+    cfg = cfg_manager.current
+    report = await telemetry.get_calibration_report(
+        retrain_min_samples=cfg.system1.retrain_min_labeled_samples
+    )
     return {
         "resident_tier": residency.resident_tier.value if residency.resident_tier else None,
-        "shadow_mode": cfg_manager.current.shadow_mode,
-        "system1_engine": cfg_manager.current.system1.engine.value,
+        "shadow_mode": cfg.shadow_mode,
+        "system1_engine": cfg.system1.engine.value,
         "sessions": sessions.snapshot_stats(),
         **report,
     }
@@ -209,8 +230,9 @@ async def export_training(limit: int = Query(default=500, ge=1, le=5000)) -> dic
 async def reload_config() -> dict[str, Any]:
     old_cfg, new_cfg = cfg_manager.reload()
     sessions.update_config(new_cfg.session)
+    system1.reset_cached_model()
 
-    # Bug 9 fix: scarica il vecchio modello Ollama di System 1 se è cambiato o è stato disabilitato
+    # Bug 9 fix: scarica il vecchio modello Ollama di System 1 se era Ollama ed è cambiato/disabilitato
     if (
         old_cfg.system1.enabled
         and old_cfg.system1.engine == System1Engine.OLLAMA_LOGPROBS
@@ -232,6 +254,6 @@ async def reload_config() -> dict[str, Any]:
         "config_path": str(cfg_manager.path),
         "shadow_mode": new_cfg.shadow_mode,
         "system1_engine": new_cfg.system1.engine.value,
-        "system1": new_cfg.system1.model,
+        "system1_checkpoint": new_cfg.system1.laya_checkpoint_path,
         "worker": new_cfg.tiers[TierName.WORKER_FAST].effective_model,
     }

@@ -33,12 +33,18 @@ class TelemetryDB:
                     source TEXT NOT NULL,
                     shadow_active INTEGER NOT NULL,
                     p_architect REAL,
+                    complexity TEXT NOT NULL DEFAULT 'standard',
+                    tool_profile TEXT NOT NULL DEFAULT 'full',
+                    pruning_level TEXT NOT NULL DEFAULT 'epoch_standard',
+                    thinking_enabled INTEGER NOT NULL DEFAULT 0,
+                    abstained INTEGER NOT NULL DEFAULT 0,
                     router_latency_ms REAL NOT NULL,
                     consult_latency_ms REAL NOT NULL,
                     ttft_ms REAL,
                     total_latency_ms REAL,
                     prompt_tokens_est INTEGER NOT NULL,
                     pruned_tokens INTEGER NOT NULL,
+                    saved_tool_tokens INTEGER NOT NULL DEFAULT 0,
                     vram_switched INTEGER NOT NULL,
                     fallback_used INTEGER NOT NULL DEFAULT 0,
                     had_input_error INTEGER NOT NULL,
@@ -50,13 +56,23 @@ class TelemetryDB:
                 );
                 """
             )
-            # Migrazione leggera per database esistenti creati prima di probe_snippet
+            # Migrazioni leggere per database creati da versioni precedenti
             cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(routing_events);").fetchall()
             }
-            if "probe_snippet" not in cols:
-                self._conn.execute("ALTER TABLE routing_events ADD COLUMN probe_snippet TEXT;")
+            migrations = [
+                ("probe_snippet", "TEXT"),
+                ("complexity", "TEXT NOT NULL DEFAULT 'standard'"),
+                ("tool_profile", "TEXT NOT NULL DEFAULT 'full'"),
+                ("pruning_level", "TEXT NOT NULL DEFAULT 'epoch_standard'"),
+                ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
+                ("abstained", "INTEGER NOT NULL DEFAULT 0"),
+                ("saved_tool_tokens", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    self._conn.execute(f"ALTER TABLE routing_events ADD COLUMN {col_name} {col_def};")
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);"
             )
@@ -76,9 +92,11 @@ class TelemetryDB:
                 """
                 INSERT INTO routing_events (
                     request_id, ts, session_key, decided_tier, executed_tier, mode, source,
-                    shadow_active, p_architect, router_latency_ms, consult_latency_ms,
-                    prompt_tokens_est, pruned_tokens, vram_switched, had_input_error, reason, probe_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    shadow_active, p_architect, complexity, tool_profile, pruning_level,
+                    thinking_enabled, abstained, router_latency_ms, consult_latency_ms,
+                    prompt_tokens_est, pruned_tokens, saved_tool_tokens, vram_switched,
+                    had_input_error, reason, probe_snippet
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -90,10 +108,16 @@ class TelemetryDB:
                     decision.source.value,
                     int(decision.shadow_active),
                     decision.p_architect,
+                    decision.complexity.value,
+                    decision.tool_profile.value,
+                    decision.pruning_level.value,
+                    int(decision.thinking_enabled),
+                    int(decision.abstained),
                     round(decision.router_latency_ms, 2),
                     round(decision.consult_latency_ms, 2),
                     prompt_tokens_est,
                     decision.pruned_tokens,
+                    decision.saved_tool_tokens,
                     int(decision.vram_switched),
                     int(had_input_error),
                     decision.reason[:200],
@@ -190,7 +214,7 @@ class TelemetryDB:
             return
         await asyncio.to_thread(self._label_prev_sync, prev_request_id, had_error, repeated_error)
 
-    def _calibration_sync(self) -> dict[str, Any]:
+    def _calibration_sync(self, retrain_min_samples: int) -> dict[str, Any]:
         with self._lock:
             rows = self._conn.execute(
                 """
@@ -199,12 +223,26 @@ class TelemetryDB:
                        ROUND(AVG(router_latency_ms), 1) AS avg_router_ms,
                        ROUND(AVG(ttft_ms), 1) AS avg_ttft_ms,
                        ROUND(AVG(total_latency_ms), 1) AS avg_total_ms,
+                       SUM(pruned_tokens) AS total_pruned_tokens,
+                       SUM(saved_tool_tokens) AS total_saved_tool_tokens,
                        ROUND(AVG(next_turn_repeated_error), 3) AS repeat_error_rate,
                        SUM(CASE WHEN outcome_status = 'client_cancelled' THEN 1 ELSE 0 END) AS cancelled
                 FROM routing_events
                 GROUP BY executed_tier, mode
                 """
             ).fetchall()
+
+            savings_row = self._conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_events,
+                    SUM(CASE WHEN next_turn_repeated_error IS NOT NULL THEN 1 ELSE 0 END) AS labeled_events,
+                    COALESCE(SUM(pruned_tokens), 0) AS total_pruned_tokens,
+                    COALESCE(SUM(saved_tool_tokens), 0) AS total_saved_tool_tokens,
+                    COALESCE(SUM(vram_switched), 0) AS total_vram_switches
+                FROM routing_events
+                """
+            ).fetchone()
 
             buckets = self._conn.execute(
                 """
@@ -214,9 +252,8 @@ class TelemetryDB:
                         WHEN p_architect < 0.4 THEN '0.2-0.4'
                         WHEN p_architect < 0.5 THEN '0.4-0.5'
                         WHEN p_architect < 0.6 THEN '0.5-0.6'
-                        WHEN p_architect < 0.7 THEN '0.6-0.7'
-                        WHEN p_architect < 0.8 THEN '0.7-0.8'
-                        ELSE '0.8-1.0'
+                        WHEN p_architect < 0.75 THEN '0.6-0.75'
+                        ELSE '0.75-1.0'
                     END AS p_bucket,
                     COUNT(*) AS n,
                     ROUND(AVG(next_turn_had_error), 3) AS next_error_rate,
@@ -230,29 +267,44 @@ class TelemetryDB:
 
             recent = self._conn.execute(
                 """
-                SELECT request_id, decided_tier, executed_tier, mode, source, p_architect,
-                       router_latency_ms, ttft_ms, outcome_status, next_turn_repeated_error, reason
+                SELECT request_id, decided_tier, executed_tier, mode, source, complexity,
+                       tool_profile, saved_tool_tokens, pruned_tokens, thinking_enabled,
+                       p_architect, router_latency_ms, ttft_ms, outcome_status,
+                       next_turn_repeated_error, reason
                 FROM routing_events
                 ORDER BY ts DESC LIMIT 15
                 """
             ).fetchall()
 
+        labeled_n = int(savings_row["labeled_events"] or 0)
         return {
+            "token_savings": {
+                "total_events": int(savings_row["total_events"] or 0),
+                "labeled_events": labeled_n,
+                "total_pruned_tokens": int(savings_row["total_pruned_tokens"] or 0),
+                "total_saved_tool_tokens": int(savings_row["total_saved_tool_tokens"] or 0),
+                "total_input_tokens_saved": int(savings_row["total_pruned_tokens"] or 0)
+                + int(savings_row["total_saved_tool_tokens"] or 0),
+                "total_vram_switches": int(savings_row["total_vram_switches"] or 0),
+                "retrain_recommended": labeled_n >= retrain_min_samples,
+                "retrain_min_samples": retrain_min_samples,
+            },
             "summary_by_tier": [dict(r) for r in rows],
             "p_architect_buckets": [dict(r) for r in buckets],
             "recent_decisions": [dict(r) for r in recent],
         }
 
-    async def get_calibration_report(self) -> dict[str, Any]:
-        return await asyncio.to_thread(self._calibration_sync)
+    async def get_calibration_report(self, retrain_min_samples: int = 100) -> dict[str, Any]:
+        return await asyncio.to_thread(self._calibration_sync, retrain_min_samples)
 
     def _export_labeled_sync(self, limit: int) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT request_id, ts, decided_tier, executed_tier, source, p_architect,
+                SELECT request_id, ts, decided_tier, executed_tier, source, complexity,
+                       tool_profile, pruning_level, thinking_enabled, p_architect,
                        had_input_error, next_turn_had_error, next_turn_repeated_error,
-                       prompt_tokens_est, probe_snippet, reason
+                       prompt_tokens_est, pruned_tokens, saved_tool_tokens, probe_snippet, reason
                 FROM routing_events
                 WHERE next_turn_repeated_error IS NOT NULL
                 ORDER BY ts DESC

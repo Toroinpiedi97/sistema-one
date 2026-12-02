@@ -9,7 +9,7 @@ from typing import Any
 
 from app.config import SessionConfig
 from app.router.inspector import classify_message
-from app.schemas import TierName, TurnKind, extract_message_text
+from app.schemas import TierName, ToolProfile, TurnKind, extract_message_text
 
 
 @dataclass
@@ -22,6 +22,8 @@ class TurnObservation:
     breaker_reason: str | None
     prev_request_id: str | None
     sticky_tier: TierName
+    total_consults: int = 0
+    locked_tool_profile: ToolProfile | None = None
     demoted_now: bool = False
 
 
@@ -29,6 +31,7 @@ class TurnObservation:
 class SessionState:
     session_key: str
     sticky_tier: TierName = TierName.WORKER_FAST
+    locked_tool_profile: ToolProfile | None = None
     clean_turns_since_escalation: int = 0
     consecutive_error_turns: int = 0
     same_error_streak: int = 0
@@ -41,7 +44,7 @@ class SessionState:
 
 
 class SessionStore:
-    """Gestisce sessioni stateful con fingerprint collision-resistant, LRU/TTL e isteresi."""
+    """Gestisce sessioni stateful con fingerprint collision-resistant, LRU/TTL, isteresi e tool-profile lock."""
 
     def __init__(self, cfg: SessionConfig) -> None:
         self._cfg = cfg
@@ -141,6 +144,8 @@ class SessionStore:
                 breaker_reason=None,
                 prev_request_id=prev_request_id,
                 sticky_tier=state.sticky_tier,
+                total_consults=state.total_consults,
+                locked_tool_profile=state.locked_tool_profile,
             )
 
         repeated_prev_error = bool(latest_error_sig and latest_error_sig == state.last_error_sig)
@@ -188,6 +193,8 @@ class SessionStore:
             breaker_reason=breaker_reason,
             prev_request_id=prev_request_id,
             sticky_tier=state.sticky_tier,
+            total_consults=state.total_consults,
+            locked_tool_profile=state.locked_tool_profile,
             demoted_now=demoted_now,
         )
 
@@ -197,6 +204,13 @@ class SessionStore:
             state.sticky_tier = tier
             if tier == TierName.ARCHITECT_MOE:
                 state.clean_turns_since_escalation = 0
+
+    def lock_tool_profile(self, session_key: str, profile: ToolProfile) -> None:
+        """Blocca il profilo tool nella sessione per non invalidare la prefix cache tra turni."""
+        state = self._sessions.get(session_key)
+        if state and profile != ToolProfile.NONE:
+            if state.locked_tool_profile is None or profile == ToolProfile.FULL:
+                state.locked_tool_profile = profile
 
     def record_request_id(self, session_key: str, request_id: str, consult_used: bool = False) -> None:
         state = self._sessions.get(session_key)

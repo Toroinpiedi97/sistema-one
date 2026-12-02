@@ -30,12 +30,32 @@ class RoutingSource(StrEnum):
     HEURISTIC_FASTPATH = "heuristic_fastpath"
     SYSTEM1_LOGPROB = "system1_logprob"
     SYSTEM1_LAYA = "system1_laya"
+    SYSTEM1_FALLBACK_LOCAL = "system1_fallback_local"
     FALLBACK_SAFE = "fallback_safe"
 
 
 class ExecutionMode(StrEnum):
     DIRECT = "direct"
     CONSULT_THEN_WORKER = "consult_then_worker"
+
+
+class ComplexityClass(StrEnum):
+    TRIVIAL = "trivial"
+    STANDARD = "standard"
+    WORKER_THINK = "worker_think"
+    DEEP = "deep"
+
+
+class ToolProfile(StrEnum):
+    NONE = "none"
+    CORE = "core"
+    FULL = "full"
+
+
+class PruningLevel(StrEnum):
+    MINIMAL = "minimal"
+    EPOCH_STANDARD = "epoch_standard"
+    AGGRESSIVE = "aggressive"
 
 
 class RouteDecision(BaseModel):
@@ -47,7 +67,14 @@ class RouteDecision(BaseModel):
     reason: str
     router_latency_ms: float
     shadow_active: bool = False
+    complexity: ComplexityClass = ComplexityClass.STANDARD
+    tool_profile: ToolProfile = ToolProfile.FULL
+    pruning_level: PruningLevel = PruningLevel.EPOCH_STANDARD
+    thinking_enabled: bool = False
+    max_tokens_cap: int | None = None
+    abstained: bool = False
     pruned_tokens: int = 0
+    saved_tool_tokens: int = 0
     consult_latency_ms: float = 0.0
     vram_switched: bool = False
 
@@ -100,3 +127,11 @@ def estimate_message_tokens(message: dict[str, Any]) -> int:
 
 def estimate_conversation_tokens(messages: list[dict[str, Any]]) -> int:
     return sum(estimate_message_tokens(m) for m in messages)
+
+
+def estimate_tools_tokens(tools: list[dict[str, Any]] | None) -> int:
+    """Stima i token occupati dagli schemi JSON dei tool nel prompt di sistema."""
+    if not tools:
+        return 0
+    raw = json.dumps(tools, ensure_ascii=False)
+    return max(10, int(len(raw) / 3.5))

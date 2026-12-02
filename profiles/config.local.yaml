@@ -1,35 +1,73 @@
 # =============================================================================
-# Sistema One — Profilo 100% LOCALE / OPEN-SOURCE (12 GB VRAM + CPU/RAM)
+# Sistema One — Profilo 100% LOCALE (HP Omen Max AI: 5070 Ti 12 GB + 32 GB RAM + Ryzen AI 9)
+# Motore decisionale: Solo Laya puro su CPU (4 teste, 0 MB VRAM, ~1 GB RAM)
 # =============================================================================
 host: "127.0.0.1"
 port: 4000
 virtual_model_name: "sysrouter/auto"
 
-# Metti true per i primi 2 giorni di calibrazione su dati reali
 shadow_mode: false
 sqlite_path: "sysrouter_telemetry.db"
-# Metti true se vuoi salvare gli snippet per ri-addestrare Laya in futuro
-store_probe_for_training: false
+store_probe_for_training: true
 
 system1:
   enabled: true
-  engine: "ollama_logprobs"          # Opzioni: "ollama_logprobs" | "laya"
-  base_url: "http://127.0.0.1:11434"
-  model: "qwen3.5:0.8b"              # Alternativa: "qwen3:1.7b" o "gemma4:e2b"
-  laya_endpoint: null                # Es. "http://127.0.0.1:8100/predict" oppure null (in-process)
-  laya_model: "convaiinnovations/laya-typed-decisions"
+  engine: "laya"
+  laya_endpoint: null
+  laya_model: "convaiinnovations/laya"
+  laya_variant: "multilingual"
+  laya_checkpoint_path: "models/laya_router"
+  laya_device: "cpu"
+  laya_cpu_threads: 8
+  bootstrap_seeds_path: "seeds/laya_bootstrap_it_en.jsonl"
+  retrain_min_labeled_samples: 100
   timeout_s: 3.0
-  keep_alive: -1
-  num_gpu: 0                         # 0 = gira 100% su CPU (zero contesa VRAM con la GPU)
-  num_ctx: 2048
-  architect_prob_threshold: 0.65     # Calibrabile via scripts/calibrate.py
+  worker_direct_max_prob: 0.50
+  architect_prob_threshold: 0.75
+  abstain_margin: 0.12
+  consult_before_escalate: true
+  max_consults_before_escalate: 1
+  trivial_prob_threshold: 0.65
+  tool_trim_prob_threshold: 0.65
+  aggressive_prune_prob_threshold: 0.70
+
+tool_trimming:
+  enabled: true
+  cache_safe_session_lock: true
+  allow_drop_on_short_turns: 3
+  core_tools:
+    - "read_file"
+    - "view_file"
+    - "replace_in_file"
+    - "replace_file_content"
+    - "edit_file"
+    - "apply_diff"
+    - "write_to_file"
+    - "execute_command"
+    - "run_command"
+    - "bash"
+    - "search_files"
+    - "grep"
+    - "list_files"
+    - "glob"
+
+output_budget:
+  enabled: true
+  trivial_max_tokens: 768
+  standard_max_tokens: 2048
+  worker_think_max_tokens: 3072
+  deep_max_tokens: 6144
+  trivial_thinking: false
+  standard_thinking: false
+  worker_think_thinking: true
+  deep_thinking: true
 
 residency:
   evict_worker_on_architect: true
   evict_worker_on_consult: true
   ollama_url: "http://127.0.0.1:11434"
-  architect_release_url: null        # Es. "http://127.0.0.1:8000/v1/admin/unload"
-  architect_release_cmd: null        # Es. "coli unload"
+  architect_release_url: null
+  architect_release_cmd: null
   evict_verify_timeout_s: 4.0
 
 session:
@@ -39,16 +77,18 @@ session:
   clean_turns_to_demote: 3
   error_patterns:
     - "Traceback \\(most recent call last\\)"
-    - "error\\[E\\d{4}\\]"
-    - "TS\\d{4}:"
-    - "(?i)(assertionerror|segmentation fault|panic:|race condition|deadlock|syntaxerror)"
     - "(?m)^FAILED\\s+"
+    - "(?i)(AssertionError|ModuleNotFoundError|ImportError|AttributeError|TypeError|SyntaxError|ValidationError|RecursionError|TimeoutError)"
+    - "TS\\d{4}:"
+    - "(?m)^FAIL\\s+.*\\.(test|spec)\\.[jt]sx?"
+    - "(?i)(ReferenceError|UnhandledPromiseRejection|ERR_MODULE_NOT_FOUND|Hydration failed|ESLint:|error TS\\d+)"
+    - "(?i)(segmentation fault|panic:|race condition|deadlock|out of memory|oom)"
     - "(?i)exit code:\\s*[1-9]\\d*"
 
 consult:
   enabled: true
   max_brief_tokens: 3600
-  max_advice_tokens: 550
+  max_advice_tokens: 450
   timeout_s: 180.0
 
 pruning:
@@ -68,16 +108,17 @@ architect_keywords:
   - "migrazione database"
   - "refactor multi-file"
   - "memory leak"
+  - "hydration mismatch"
 
 tiers:
   worker_fast:
     backend: "ollama"
     is_local: true
     base_url: "http://127.0.0.1:11434/v1"
-    # Migliori pick 12 GB VRAM: "gemma4:12b" (Q4 ~8GB), "ornith-1.5:9b" (~5.6GB), "mimo-v2.6:9b-q5_k_m"
     model: "gemma4:12b"
     derived_alias: "sysrouter-worker:latest"
     num_ctx: 32768
+    thinking_param_mode: "ollama_think"
     api_key: "ollama"
     timeout_s: 120.0
 
@@ -85,7 +126,7 @@ tiers:
     backend: "openai_compat"
     is_local: true
     base_url: "http://127.0.0.1:8000/v1"
-    # Migliori pick locali: "Qwen3.8-Flash-Next" (Colibri/llama.cpp) o "Qwen3.8-27B"
     model: "Qwen3.8-Flash-Next"
+    thinking_param_mode: "reasoning_effort"
     api_key: "colibri"
     timeout_s: 600.0

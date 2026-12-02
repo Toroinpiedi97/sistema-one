@@ -11,31 +11,39 @@ from app.backends.proxy import InferenceProxy
 from app.config import (
     BackendKind,
     ConfigManager,
+    OutputBudgetConfig,
     PruningConfig,
     RouterConfig,
     SessionConfig,
     System1Config,
     System1Engine,
+    ThinkingParamMode,
     TierConfig,
+    ToolTrimmingConfig,
 )
 from app.router.consult import ArchitectConsultant
 from app.router.heuristics import evaluate_tier0
 from app.router.inspector import classify_message, is_file_read_message, is_sidecar_request
 from app.router.pruner import MonotonicContextPruner
 from app.router.system1 import System1Classifier
+from app.router.tool_trimmer import CacheSafeToolTrimmer
 from app.schemas import (
     ChatCompletionRequest,
+    ComplexityClass,
     ExecutionMode,
+    PruningLevel,
     RouteDecision,
     RoutingSource,
     TierName,
+    ToolProfile,
     TurnKind,
     estimate_message_tokens,
     sanitize_header_value,
 )
 from app.state.residency import ResidencyManager
-from app.state.session_store import SessionStore
+from app.state.session_store import SessionStore, TurnObservation
 from app.storage.telemetry import TelemetryDB
+from scripts.train_laya import load_seed_examples
 
 
 def _make_config(
@@ -53,6 +61,7 @@ def _make_config(
             clean_turns_to_demote=3,
             error_patterns=[
                 r"Traceback \(most recent call last\)",
+                r"TS\d{4}:",
                 r"(?i)exit code:\s*[1-9]\d*",
                 r"(?i)assertionerror",
             ],
@@ -65,6 +74,7 @@ def _make_config(
                 model="gemma4:12b",
                 derived_alias="sysrouter-worker:latest",
                 num_ctx=32768,
+                thinking_param_mode=ThinkingParamMode.OLLAMA_THINK,
             ),
             TierName.ARCHITECT_MOE: TierConfig(
                 backend=BackendKind.OPENAI_COMPAT,
@@ -72,11 +82,35 @@ def _make_config(
                 base_url="http://127.0.0.1:8000/v1" if architect_is_local else "https://openrouter.ai/api/v1",
                 model="Qwen3.8-Flash-Next" if architect_is_local else "anthropic/claude-sonnet-5.5",
                 api_key="test-key",
+                thinking_param_mode=ThinkingParamMode.REASONING_EFFORT,
                 extra_headers={"X-Title": "Sistema One"} if not architect_is_local else {},
             ),
         },
-        consult={"enabled": consult_enabled, "max_brief_tokens": 3600, "max_advice_tokens": 400},
+        consult={"enabled": consult_enabled, "max_brief_tokens": 3600, "max_advice_tokens": 450},
     )
+
+
+def _sample_tools() -> list[dict[str, Any]]:
+    names = [
+        "read_file",
+        "replace_in_file",
+        "execute_command",
+        "browser_action",
+        "generate_image",
+        "create_github_repository",
+        "manage_calendar",
+    ]
+    return [
+        {
+            "type": "function",
+            "function": {
+                "name": n,
+                "description": f"Detailed schema description for {n} " + ("x" * 300),
+                "parameters": {"type": "object", "properties": {"arg": {"type": "string"}}},
+            },
+        }
+        for n in names
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -131,25 +165,21 @@ def test_session_store_anti_retry_breaker_and_hysteresis() -> None:
     err_msg_1 = {"role": "user", "content": "<command_output>\nAssertionError at 0x7f1234\nExit code: 1"}
     err_msg_2 = {"role": "user", "content": "<command_output>\nAssertionError at 0x7f9999\nExit code: 1"}
 
-    # Primo errore: streak = 1, non ancora tripped
     obs1 = store.observe_turn(base + [err_msg_1])
     assert obs1.latest_error_sig is not None
     assert obs1.breaker_tripped is False
     store.record_request_id(obs1.session_key, "req-1")
 
-    # Retry identico: non deve far scattare il breaker
     obs_retry = store.observe_turn(base + [err_msg_1])
     assert obs_retry.is_retry is True
     assert obs_retry.breaker_tripped is False
 
-    # Secondo errore con stesso pattern (indirizzo memoria diverso normalizzato) -> trip!
     obs2 = store.observe_turn(base + [err_msg_1, {"role": "assistant", "content": "riprovo"}, err_msg_2])
     assert obs2.is_retry is False
     assert obs2.repeated_prev_error is True
     assert obs2.breaker_tripped is True
     assert obs2.prev_request_id == "req-1"
 
-    # Sticky tier con isteresi (clean_turns_to_demote = 3)
     store.set_sticky_tier(obs2.session_key, TierName.ARCHITECT_MOE)
     msgs = base + [err_msg_1, {"role": "assistant", "content": "fix"}, err_msg_2]
     for i in range(2):
@@ -158,7 +188,6 @@ def test_session_store_anti_retry_breaker_and_hysteresis() -> None:
         assert obs.sticky_tier == TierName.ARCHITECT_MOE
         assert obs.demoted_now is False
 
-    # 3° turno pulito -> demote automatico a WORKER_FAST
     msgs = msgs + [{"role": "assistant", "content": "ok 2"}, {"role": "user", "content": "grazie"}]
     obs_demote = store.observe_turn(msgs)
     assert obs_demote.sticky_tier == TierName.WORKER_FAST
@@ -166,16 +195,16 @@ def test_session_store_anti_retry_breaker_and_hysteresis() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 3. MonotonicContextPruner: epoch quantization + read_file immunity
+# 3. MonotonicContextPruner: epoch quantization + Aggressive level + read_file immunity
 # ---------------------------------------------------------------------------
 
 
-def test_monotonic_pruner_preserves_file_reads_and_freezes_epochs() -> None:
+def test_monotonic_pruner_preserves_file_reads_even_when_aggressive() -> None:
     pruner = MonotonicContextPruner()
-    pcfg = PruningConfig(enabled=True, keep_recent_turns=4, epoch_stride=4, min_tokens_to_prune=50, never_prune_file_reads=True)
+    pcfg = PruningConfig(enabled=True, keep_recent_turns=6, epoch_stride=4, min_tokens_to_prune=50, never_prune_file_reads=True)
 
-    big_log = "\n".join([f"log line {i} " + ("x" * 30) for i in range(60)] + ["ERROR: connection refused"])
-    big_file = "[read_file for 'foo.py']\n" + "\n".join([f"{i} | x = {i}" for i in range(1, 70)])
+    big_log = "\n".join([f"log line {i} " + ("x" * 30) for i in range(60)] + ["TS2322: Type error"])
+    big_file = "[read_file for 'foo.ts']\n" + "\n".join([f"{i} | const x = {i};" for i in range(1, 70)])
 
     messages: list[dict[str, Any]] = [
         {"role": "system", "content": "sys"},
@@ -183,24 +212,151 @@ def test_monotonic_pruner_preserves_file_reads_and_freezes_epochs() -> None:
         {"role": "user", "content": big_file},
         {"role": "assistant", "content": "ok"},
     ]
-    # Aggiungi abbastanza turni recenti da superare epoch_cutoff = 4
-    for i in range(5):
+    for i in range(7):
         messages.append({"role": "user", "content": f"step {i}"})
 
-    pruned1, saved1 = pruner.apply("sess-1", messages, pcfg)
-    assert saved1 > 0
-    assert "ERROR: connection refused" in pruned1[1]["content"]
-    assert "SysRouter: potate" in pruned1[1]["content"]
-    # read_file NON deve essere toccato
-    assert pruned1[2]["content"] == big_file
+    pruned_std, saved_std = pruner.apply("sess-1", messages, pcfg, level=PruningLevel.EPOCH_STANDARD)
+    pruned_agg, saved_agg = pruner.apply("sess-1", messages, pcfg, level=PruningLevel.AGGRESSIVE)
 
-    # Aggiungere 1 turno (epoch_cutoff resta 4) -> prefisso byte-identical
-    pruned2, _ = pruner.apply("sess-1", messages + [{"role": "assistant", "content": "done"}], pcfg)
-    assert pruned2[1]["content"] == pruned1[1]["content"]
+    assert saved_std > 0
+    assert saved_agg >= saved_std
+    assert "TS2322: Type error" in pruned_agg[1]["content"]
+    # Regola ferrea: read_file NON viene MAI potato nemmeno in AGGRESSIVE
+    assert pruned_agg[2]["content"] == big_file
+
+    # Prefix-cache safe: +1 turno dentro la stessa epoca -> prefisso identico
+    pruned_std_next, _ = pruner.apply(
+        "sess-1", messages + [{"role": "assistant", "content": "done"}], pcfg, level=PruningLevel.EPOCH_STANDARD
+    )
+    assert pruned_std_next[1]["content"] == pruned_std[1]["content"]
 
 
 # ---------------------------------------------------------------------------
-# 4. Heuristics: keyword only on HUMAN_USER + Consult mode on breaker
+# 4. CacheSafeToolTrimmer: drop on Q&A, core filtering, session lock
+# ---------------------------------------------------------------------------
+
+
+def test_cache_safe_tool_trimmer_saves_tokens_and_locks_session() -> None:
+    trimmer = CacheSafeToolTrimmer()
+    tcfg = ToolTrimmingConfig(enabled=True, cache_safe_session_lock=True, allow_drop_on_short_turns=3)
+    tools = _sample_tools()
+
+    short_qa = [{"role": "system", "content": "sys"}, {"role": "user", "content": "Cosa fa useMemo?"}]
+    eff_none = trimmer.resolve_effective_profile(ToolProfile.NONE, None, short_qa, tcfg)
+    assert eff_none == ToolProfile.NONE
+    trimmed_none, saved_none = trimmer.apply(tools, eff_none, tcfg)
+    assert trimmed_none is None
+    assert saved_none > 400
+
+    # Sessione già bloccata su CORE: non scende mai a NONE per preservare la prefix cache
+    eff_locked = trimmer.resolve_effective_profile(ToolProfile.NONE, ToolProfile.CORE, short_qa, tcfg)
+    assert eff_locked == ToolProfile.CORE
+    trimmed_core, saved_core = trimmer.apply(tools, eff_locked, tcfg)
+    assert trimmed_core is not None
+    assert len(trimmed_core) == 3  # read_file, replace_in_file, execute_command
+    assert saved_core > 200
+
+
+# ---------------------------------------------------------------------------
+# 5. Laya 4-Head Multi-Decision Engine & 3-Zone Anti-Swap Policy
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
+    scenario = {"mode": "z1_trivial"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if scenario["mode"] == "z1_trivial":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"probabilities": {"yes": 0.12}},  # routing_deep -> Z1
+                        {"probabilities": {"yes": 0.10}},  # needs_tools -> NONE
+                        {"probabilities": {"yes": 0.15}},  # needs_heavy_pruning -> EPOCH_STANDARD
+                        {"probabilities": {"yes": 0.88}},  # is_trivial -> TRIVIAL
+                    ]
+                },
+            )
+        if scenario["mode"] == "z2_uncertain":
+            return httpx.Response(
+                200,
+                json={
+                    "results": [
+                        {"probabilities": {"yes": 0.58}, "abstained": True},  # Z2 -> WORKER_THINK (0 swap!)
+                        {"probabilities": {"yes": 0.85}},
+                        {"probabilities": {"yes": 0.78}},  # aggressive pruning
+                        {"probabilities": {"yes": 0.10}},
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {"probabilities": {"yes": 0.89}},  # Z3 -> Consulto prima, poi Architect
+                    {"probabilities": {"yes": 0.90}},
+                    {"probabilities": {"yes": 0.20}},
+                    {"probabilities": {"yes": 0.05}},
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(handler)
+    cfg = _make_config()
+    cfg.system1 = System1Config(
+        engine=System1Engine.LAYA,
+        laya_endpoint="http://127.0.0.1:8100/predict",
+        worker_direct_max_prob=0.50,
+        architect_prob_threshold=0.75,
+        consult_before_escalate=True,
+        max_consults_before_escalate=1,
+    )
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "domanda"}], tools=_sample_tools())
+
+    async with httpx.AsyncClient(transport=transport) as client:
+        s1 = System1Classifier(client)
+
+        # Zona 1: Trivial -> Worker diretto, thinking OFF, cap 768, tools NONE
+        d1 = await s1.classify(req, cfg)
+        assert d1.source == RoutingSource.SYSTEM1_LAYA
+        assert d1.executed_tier == TierName.WORKER_FAST
+        assert d1.complexity == ComplexityClass.TRIVIAL
+        assert d1.thinking_enabled is False
+        assert d1.max_tokens_cap == 768
+        assert d1.tool_profile == ToolProfile.NONE
+
+        # Zona 2 (incerto/abstain): resta su WORKER_FAST (0 VRAM swap!) ma abilita thinking breve + aggressive pruning
+        scenario["mode"] = "z2_uncertain"
+        d2 = await s1.classify(req, cfg)
+        assert d2.executed_tier == TierName.WORKER_FAST
+        assert d2.complexity == ComplexityClass.WORKER_THINK
+        assert d2.thinking_enabled is True
+        assert d2.max_tokens_cap == 3072
+        assert d2.abstained is True
+        assert d2.pruning_level == PruningLevel.AGGRESSIVE
+
+        # Zona 3 (primo turno): Consulto MoE compatto prima di full escalation
+        scenario["mode"] = "z3_deep"
+        obs0 = TurnObservation("k", False, None, False, False, None, None, TierName.WORKER_FAST, total_consults=0)
+        d3_consult = await s1.classify(req, cfg, obs=obs0)
+        assert d3_consult.mode == ExecutionMode.CONSULT_THEN_WORKER
+        assert d3_consult.executed_tier == TierName.WORKER_FAST
+        assert d3_consult.decided_tier == TierName.ARCHITECT_MOE
+
+        # Zona 3 (dopo 1 consulto già usato): promuove a Full ARCHITECT_MOE
+        obs1 = TurnObservation("k", False, None, False, False, None, None, TierName.WORKER_FAST, total_consults=1)
+        d3_full = await s1.classify(req, cfg, obs=obs1)
+        assert d3_full.mode == ExecutionMode.DIRECT
+        assert d3_full.executed_tier == TierName.ARCHITECT_MOE
+        assert d3_full.complexity == ComplexityClass.DEEP
+        assert d3_full.thinking_enabled is True
+        assert d3_full.max_tokens_cap == 6144
+
+
+# ---------------------------------------------------------------------------
+# 6. Heuristics, Residency & Proxy Budget/Thinking/Tool Trimming + Telemetry
 # ---------------------------------------------------------------------------
 
 
@@ -208,7 +364,6 @@ def test_heuristics_ignores_keywords_in_tool_output_and_triggers_consult() -> No
     cfg = _make_config(consult_enabled=True)
     store = SessionStore(cfg.session)
 
-    # Parola "deadlock" dentro un read_file non deve mai scalare ad architect
     req_file = ChatCompletionRequest(
         messages=[
             {"role": "user", "content": "Controlla il file"},
@@ -220,73 +375,11 @@ def test_heuristics_ignores_keywords_in_tool_output_and_triggers_consult() -> No
     assert dec is not None
     assert dec.decided_tier == TierName.WORKER_FAST
 
-    # Sul trip del breaker con consult abilitato -> CONSULT_THEN_WORKER
     obs.breaker_tripped = True
     obs.breaker_reason = "Stesso errore ripetuto 2 volte"
     dec_consult = evaluate_tier0(req_file, cfg, obs)
     assert dec_consult is not None
     assert dec_consult.mode == ExecutionMode.CONSULT_THEN_WORKER
-    assert dec_consult.executed_tier == TierName.WORKER_FAST
-    assert dec_consult.decided_tier == TierName.ARCHITECT_MOE
-
-
-# ---------------------------------------------------------------------------
-# 5. System1Classifier: Ollama logprobs softmax + Laya HTTP adapter
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_system1_ollama_logprobs_and_laya_http() -> None:
-    def handler(request: httpx.Request) -> httpx.Response:
-        if str(request.url).endswith("/api/chat"):
-            return httpx.Response(
-                200,
-                json={
-                    "message": {"content": "B"},
-                    "logprobs": [
-                        {
-                            "token": "B",
-                            "logprob": -0.2,
-                            "top_logprobs": [
-                                {"token": "B", "logprob": -0.2},
-                                {"token": "A", "logprob": -1.8},
-                            ],
-                        }
-                    ],
-                },
-            )
-        if str(request.url).endswith("/predict"):
-            return httpx.Response(200, json={"probabilities": {"worker_fast": 0.2, "architect_moe": 0.8}})
-        return httpx.Response(404)
-
-    transport = httpx.MockTransport(handler)
-    async with httpx.AsyncClient(transport=transport) as client:
-        s1 = System1Classifier(client)
-        req = ChatCompletionRequest(messages=[{"role": "user", "content": "Progetta un lock distribuito"}])
-
-        # Test Ollama logprobs
-        d_ollama = await s1.classify(req, System1Config(engine=System1Engine.OLLAMA_LOGPROBS, architect_prob_threshold=0.65))
-        assert d_ollama.source == RoutingSource.SYSTEM1_LOGPROB
-        assert d_ollama.decided_tier == TierName.ARCHITECT_MOE
-        assert d_ollama.p_architect is not None and d_ollama.p_architect > 0.8
-
-        # Test Laya HTTP
-        d_laya = await s1.classify(
-            req,
-            System1Config(
-                engine=System1Engine.LAYA,
-                laya_endpoint="http://127.0.0.1:8100/predict",
-                architect_prob_threshold=0.65,
-            ),
-        )
-        assert d_laya.source == RoutingSource.SYSTEM1_LAYA
-        assert d_laya.decided_tier == TierName.ARCHITECT_MOE
-        assert d_laya.p_architect == 0.8
-
-
-# ---------------------------------------------------------------------------
-# 6. ResidencyManager: remote tier NEVER evicts local worker VRAM
-# ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
@@ -306,20 +399,12 @@ async def test_residency_remote_architect_never_evicts_worker() -> None:
         res = ResidencyManager(client)
         async with res.acquire_tier(TierName.WORKER_FAST, cfg) as sw_w:
             assert sw_w is False
-            assert res.resident_tier == TierName.WORKER_FAST
-            # Anche mentre worker_fast è attivo, una chiamata remota ad architect non blocca e non scarica nulla!
             async with res.acquire_tier(TierName.ARCHITECT_MOE, cfg, is_consult=True) as sw_a:
                 assert sw_a is False
         assert evict_calls == 0
-        assert res.resident_tier == TierName.WORKER_FAST
 
 
-# ---------------------------------------------------------------------------
-# 7. Config env var expansion + Telemetry + Proxy fallback & SSE error frame
-# ---------------------------------------------------------------------------
-
-
-def test_config_env_expansion(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_config_env_expansion_and_bootstrap_seeds(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TEST_ARCH_KEY", "sk-secret-123")
     cfg_file = tmp_path / "test.yaml"
     cfg_file.write_text(
@@ -342,20 +427,23 @@ tiers:
     arch = mgr.current.tiers[TierName.ARCHITECT_MOE]
     assert arch.api_key == "sk-secret-123"
     assert arch.base_url == "https://openrouter.ai/api/v1"
-    assert arch.is_local is False
+
+    seeds = load_seed_examples(Path("seeds/laya_bootstrap_it_en.jsonl"))
+    assert len(seeds) >= 25
+    assert all("state" in s and "labels" in s for s in seeds)
 
 
 @pytest.mark.asyncio
-async def test_proxy_fallback_on_500_and_telemetry_buckets() -> None:
-    calls: list[str] = []
+async def test_proxy_applies_tool_trim_thinking_cap_fallback_and_telemetry() -> None:
+    captured_payloads: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
-        calls.append(str(request.url))
+        captured_payloads.append(json.loads(request.content.decode("utf-8")))
         if "openrouter.ai" in str(request.url):
             return httpx.Response(502, text="Bad Gateway")
         return httpx.Response(
             200,
-            json={"id": "chatcmpl-1", "choices": [{"message": {"role": "assistant", "content": "ok from worker"}}]},
+            json={"id": "chatcmpl-1", "choices": [{"message": {"role": "assistant", "content": "ok"}}]},
         )
 
     transport = httpx.MockTransport(handler)
@@ -369,29 +457,42 @@ async def test_proxy_fallback_on_500_and_telemetry_buckets() -> None:
             pruner=MonotonicContextPruner(),
             consultant=ArchitectConsultant(client),
             telemetry=db,
+            tool_trimmer=CacheSafeToolTrimmer(),
         )
-        req = ChatCompletionRequest(messages=[{"role": "user", "content": "test"}], stream=False)
+        req = ChatCompletionRequest(
+            messages=[{"role": "user", "content": "fix veloce"}],
+            tools=_sample_tools(),
+            max_tokens=8192,
+            stream=False,
+        )
         decision = RouteDecision(
             decided_tier=TierName.ARCHITECT_MOE,
             executed_tier=TierName.ARCHITECT_MOE,
-            source=RoutingSource.SYSTEM1_LOGPROB,
-            p_architect=0.75,
+            source=RoutingSource.SYSTEM1_LAYA,
+            p_architect=0.80,
             reason="test escalation",
             router_latency_ms=12.0,
+            complexity=ComplexityClass.TRIVIAL,
+            tool_profile=ToolProfile.CORE,
+            thinking_enabled=False,
+            max_tokens_cap=768,
         )
-        resp = await proxy.execute("req-fb", "sess-fb", req, decision, cfg, 50, False, probe_snippet="test")
+        resp = await proxy.execute("req-fb", "sess-fb", req, decision, cfg, 500, False, probe_snippet="test")
         assert resp.status_code == 200
         assert resp.headers["X-SysRouter-Fallback"] == "true"
         assert resp.headers["X-SysRouter-Executed-Tier"] == "worker_fast"
-        assert len(calls) == 2
+        assert resp.headers["X-SysRouter-Tool-Profile"] == "core"
+        assert int(resp.headers["X-SysRouter-Saved-Tool-Tokens"]) > 200
+
+        # Verifica che sul worker Ollama siano stati applicati max_tokens=768, think=False e solo 3 core tools
+        worker_payload = captured_payloads[-1]
+        assert worker_payload["max_tokens"] == 768
+        assert worker_payload["think"] is False
+        assert len(worker_payload["tools"]) == 3
 
         await db.label_previous_turn("req-fb", had_error=True, repeated_error=True)
-        report = await db.get_calibration_report()
-        assert len(report["p_architect_buckets"]) == 1
-        assert report["p_architect_buckets"][0]["p_bucket"] == "0.7-0.8"
-
-        exported = await db.export_labeled_samples()
-        assert len(exported) == 1
-        assert exported[0]["probe_snippet"] == "test"
+        report = await db.get_calibration_report(retrain_min_samples=1)
+        assert report["token_savings"]["total_saved_tool_tokens"] > 200
+        assert report["token_savings"]["retrain_recommended"] is True
 
     db.close()

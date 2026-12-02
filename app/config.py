@@ -37,8 +37,14 @@ class BackendKind(StrEnum):
 
 
 class System1Engine(StrEnum):
-    OLLAMA_LOGPROBS = "ollama_logprobs"
     LAYA = "laya"
+    OLLAMA_LOGPROBS = "ollama_logprobs"
+
+
+class ThinkingParamMode(StrEnum):
+    NONE = "none"
+    OLLAMA_THINK = "ollama_think"
+    REASONING_EFFORT = "reasoning_effort"
 
 
 class TierConfig(BaseModel):
@@ -50,6 +56,7 @@ class TierConfig(BaseModel):
     api_key: str = "local"
     timeout_s: float = 120.0
     is_local: bool = True
+    thinking_param_mode: ThinkingParamMode = ThinkingParamMode.NONE
     extra_headers: dict[str, str] = Field(default_factory=dict)
 
     @property
@@ -59,16 +66,71 @@ class TierConfig(BaseModel):
 
 class System1Config(BaseModel):
     enabled: bool = True
-    engine: System1Engine = System1Engine.OLLAMA_LOGPROBS
+    engine: System1Engine = System1Engine.LAYA
     base_url: str = "http://127.0.0.1:11434"
     model: str = "qwen3.5:0.8b"
     laya_endpoint: str | None = None
-    laya_model: str = "convaiinnovations/laya-typed-decisions"
+    laya_model: str = "convaiinnovations/laya"
+    laya_variant: str = "multilingual"
+    laya_checkpoint_path: str | None = "models/laya_router"
+    laya_device: str = "cpu"
+    laya_cpu_threads: int = 8
+    bootstrap_seeds_path: str = "seeds/laya_bootstrap_it_en.jsonl"
+    retrain_min_labeled_samples: int = 100
     timeout_s: float = 3.0
     keep_alive: int | str = -1
     num_gpu: int = 0
     num_ctx: int = 2048
-    architect_prob_threshold: float = 0.65
+    # Policy a 3 zone Anti-Swap VRAM:
+    # P < worker_direct_max_prob -> Worker diretto (thinking OFF)
+    # worker_direct_max_prob <= P < architect_prob_threshold (o abstain) -> Worker + thinking breve (0 VRAM swap!)
+    # P >= architect_prob_threshold -> Consulto MoE prima (o Architect sticky se consulto già usato)
+    worker_direct_max_prob: float = 0.50
+    architect_prob_threshold: float = 0.75
+    abstain_margin: float = 0.12
+    consult_before_escalate: bool = True
+    max_consults_before_escalate: int = 1
+    trivial_prob_threshold: float = 0.65
+    tool_trim_prob_threshold: float = 0.65
+    aggressive_prune_prob_threshold: float = 0.70
+
+
+class ToolTrimmingConfig(BaseModel):
+    """Taglio cache-safe degli schemi JSON dei tool per risparmiare 3-8k token in input."""
+    enabled: bool = True
+    cache_safe_session_lock: bool = True
+    allow_drop_on_short_turns: int = 3
+    core_tools: list[str] = Field(
+        default_factory=lambda: [
+            "read_file",
+            "view_file",
+            "replace_in_file",
+            "replace_file_content",
+            "edit_file",
+            "apply_diff",
+            "write_to_file",
+            "execute_command",
+            "run_command",
+            "bash",
+            "search_files",
+            "grep",
+            "list_files",
+            "glob",
+        ]
+    )
+
+
+class OutputBudgetConfig(BaseModel):
+    """Profilo adattivo a 3 livelli (+ worker_think) per max_tokens e thinking budget."""
+    enabled: bool = True
+    trivial_max_tokens: int = 768
+    standard_max_tokens: int = 2048
+    worker_think_max_tokens: int = 3072
+    deep_max_tokens: int = 6144
+    trivial_thinking: bool = False
+    standard_thinking: bool = False
+    worker_think_thinking: bool = True
+    deep_thinking: bool = True
 
 
 class ResidencyConfig(BaseModel):
@@ -91,7 +153,7 @@ class SessionConfig(BaseModel):
 class ConsultConfig(BaseModel):
     enabled: bool = True
     max_brief_tokens: int = 3600
-    max_advice_tokens: int = 550
+    max_advice_tokens: int = 450
     timeout_s: float = 180.0
 
 
@@ -109,8 +171,10 @@ class RouterConfig(BaseModel):
     virtual_model_name: str = "sysrouter/auto"
     shadow_mode: bool = False
     sqlite_path: str = "sysrouter_telemetry.db"
-    store_probe_for_training: bool = False
+    store_probe_for_training: bool = True
     system1: System1Config = Field(default_factory=System1Config)
+    tool_trimming: ToolTrimmingConfig = Field(default_factory=ToolTrimmingConfig)
+    output_budget: OutputBudgetConfig = Field(default_factory=OutputBudgetConfig)
     residency: ResidencyConfig = Field(default_factory=ResidencyConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     consult: ConsultConfig = Field(default_factory=ConsultConfig)
