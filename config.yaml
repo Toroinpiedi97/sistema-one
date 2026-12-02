@@ -72,6 +72,15 @@ output_budget:
   worker_think_thinking: true
   deep_thinking: true
 
+optimizer:
+  # AI Focus Mode: libera VRAM/RAM e alza priorità ai processi LLM su HP Omen Max AI
+  enabled: true
+  auto_optimize_on_start: false                # Metti true per auto-throttle + LLM boost all'avvio
+  default_action: "throttle"                   # "throttle" (priorità bassa) | "suspend" (pausa reversibile) | "terminate" (chiude solo closable_apps)
+  min_free_vram_mb: 9000                       # Avvisa se la RTX 5070 Ti ha meno di 9 GB liberi
+  min_free_ram_mb: 10000                       # Avvisa se restano meno di 10 GB liberi sui 32 GB
+  boost_llm_priority: true                     # Eleva priorità di ollama, colibri, llama-server, uvicorn
+
 residency:
   evict_worker_on_architect: true
   evict_worker_on_consult: true

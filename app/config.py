@@ -165,6 +165,122 @@ class PruningConfig(BaseModel):
     never_prune_file_reads: bool = True
 
 
+class OptimizerAction(StrEnum):
+    THROTTLE = "throttle"      # Abbassa priorità CPU/IO (zero perdita stato)
+    SUSPEND = "suspend"        # Sospende temporaneamente (reversibile con restore)
+    TERMINATE = "terminate"    # Chiude gentilmente i processi nella lista chiudibili
+
+
+class OptimizerConfig(BaseModel):
+    """Ottimizzatore risorse GPU/CPU/RAM ('AI Focus Mode') per dare priorità massima agli LLM."""
+    enabled: bool = True
+    auto_optimize_on_start: bool = False
+    default_action: OptimizerAction = OptimizerAction.THROTTLE
+    min_free_vram_mb: int = 9000
+    min_free_ram_mb: int = 10000
+    boost_llm_priority: bool = True
+    # Processi MAI toccabili (safety hard-guard: OS, IDE, terminali, motori LLM)
+    protected_processes: list[str] = Field(
+        default_factory=lambda: [
+            "ollama",
+            "ollama_llama_server",
+            "llama-server",
+            "llama-cli",
+            "colibri",
+            "coli",
+            "uvicorn",
+            "python",
+            "python3",
+            "code",
+            "cursor",
+            "antigravity",
+            "windowsterminal",
+            "wt",
+            "wezterm-gui",
+            "alacritty",
+            "kitty",
+            "pwsh",
+            "powershell",
+            "cmd",
+            "bash",
+            "zsh",
+            "tmux",
+            "node",
+            "git",
+            "explorer",
+            "dwm",
+            "csrss",
+            "wininit",
+            "services",
+            "lsass",
+            "svchost",
+            "system",
+            "systemd",
+            "xorg",
+            "xwayland",
+            "gnome-shell",
+            "kwin_wayland",
+            "sshd",
+        ]
+    )
+    # Processi LLM/router a cui dare priorità alta
+    boost_processes: list[str] = Field(
+        default_factory=lambda: [
+            "ollama",
+            "ollama_llama_server",
+            "llama-server",
+            "colibri",
+            "uvicorn",
+        ]
+    )
+    # App pesanti su GPU/RAM tipiche di laptop Windows/Linux che rubano VRAM/RAM in background
+    heavy_background_apps: list[str] = Field(
+        default_factory=lambda: [
+            "chrome",
+            "msedge",
+            "brave",
+            "firefox",
+            "opera",
+            "discord",
+            "slack",
+            "spotify",
+            "ms-teams",
+            "teams",
+            "obs64",
+            "obs",
+            "steam",
+            "steamwebhelper",
+            "epicgameslauncher",
+            "wallpaper32",
+            "wallpaper64",
+            "omencommandcenter",
+            "omenhub",
+            "nvidia broadcast",
+            "onedrive",
+            "dropbox",
+            "telegram",
+            "whatsapp",
+        ]
+    )
+    # Processi pesanti che possono essere chiusi con --mode terminate (sottoinsieme sicuro di app chiudibili)
+    closable_apps: list[str] = Field(
+        default_factory=lambda: [
+            "discord",
+            "spotify",
+            "steam",
+            "steamwebhelper",
+            "epicgameslauncher",
+            "wallpaper32",
+            "wallpaper64",
+            "omencommandcenter",
+            "omenhub",
+            "obs64",
+            "obs",
+            "nvidia broadcast",
+        ]
+    )
+
+
 class RouterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
@@ -175,6 +291,7 @@ class RouterConfig(BaseModel):
     system1: System1Config = Field(default_factory=System1Config)
     tool_trimming: ToolTrimmingConfig = Field(default_factory=ToolTrimmingConfig)
     output_budget: OutputBudgetConfig = Field(default_factory=OutputBudgetConfig)
+    optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
     residency: ResidencyConfig = Field(default_factory=ResidencyConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)
     consult: ConsultConfig = Field(default_factory=ConsultConfig)

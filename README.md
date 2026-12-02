@@ -46,6 +46,32 @@ Ogni ~100 turni etichettati (`retrain_recommended: true`), ri-addestra Laya su C
 python3 scripts/train_laya.py --reload-url http://127.0.0.1:4000/v1/admin/reload
 ```
 
+## AI Focus Mode (Ottimizzatore GPU/CPU/RAM)
+
+Sistema One integra un ottimizzatore cross-platform (Windows 11 + Linux) con **hard-guard di sicurezza** (non tocca mai OS, IDE, terminali o motori LLM) per liberare VRAM/RAM dalle app in background (Discord, Steam, OBS, Wallpaper Engine, browser in background, Omen Hub, ecc.) ed elevare la priorità di `ollama`, `colibri`, `llama-server` e `uvicorn`:
+
+```bash
+# 1. Monitor live di VRAM (nvidia-smi), RAM, CPU e processi pesanti
+python3 scripts/ai_focus.py status
+
+# 2. Anteprima sicura (dry-run, nessuna modifica applicata)
+python3 scripts/ai_focus.py optimize --mode throttle
+
+# 3. Applica davvero:
+#    - throttle  -> abbassa priorità CPU/IO (zero perdita stato)
+#    - suspend   -> mette in pausa (100% reversibile con restore)
+#    - terminate -> chiude SOLO le app in `closable_apps` (i browser restano solo throttled)
+python3 scripts/ai_focus.py optimize --apply --mode throttle
+
+# 4. Ripristina tutto (eseguito anche automaticamente allo spegnimento del server)
+python3 scripts/ai_focus.py restore
+```
+
+Endpoint API equivalenti sul router:
+- `GET /v1/admin/resources`
+- `POST /v1/admin/optimize?dry_run=false&mode=throttle`
+- `POST /v1/admin/optimize/restore`
+
 ## Profili disponibili
 
 - `config.yaml` / `profiles/config.local.yaml`: 100% locale su HP Omen Max AI (Laya CPU + `gemma4:12b` Ollama + `Qwen3.8-Flash-Next` Colibri).

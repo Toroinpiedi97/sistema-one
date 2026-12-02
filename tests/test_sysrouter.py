@@ -496,3 +496,97 @@ async def test_proxy_applies_tool_trim_thinking_cap_fallback_and_telemetry() -> 
         assert report["token_savings"]["retrain_recommended"] is True
 
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# 7. ResourceOptimizer (AI Focus Mode): safety allowlist, throttle/terminate/boost/restore
+# ---------------------------------------------------------------------------
+
+
+def test_resource_optimizer_safety_and_actions(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from app.config import OptimizerAction, OptimizerConfig
+    from app.system.optimizer import GpuSnapshot, ResourceOptimizer
+
+    opt = ResourceOptimizer()
+    cfg = OptimizerConfig(
+        # Anche se qualcuno per sbaglio mettesse "explorer" o "code" tra le closable_apps,
+        # i hard-guard OS/protected DEVONO impedirne chiusura o sospensione!
+        heavy_background_apps=["chrome", "discord", "explorer", "code"],
+        closable_apps=["discord", "explorer", "code"],
+    )
+
+    fake_gpu = GpuSnapshot(
+        available=True,
+        name="RTX 5070 Ti Laptop",
+        vram_total_mb=12288,
+        vram_used_mb=3500,
+        vram_free_mb=8788,
+        gpu_util_pct=15,
+        temp_c=52,
+        per_pid_vram_mb={1001: 400, 2001: 950, 2002: 600, 3001: 1200},
+    )
+
+    class FakeProc:
+        def __init__(self, pid: int, name: str, rss_mb: float) -> None:
+            self.pid = pid
+            self.info = {
+                "pid": pid,
+                "name": name,
+                "memory_info": SimpleNamespace(rss=int(rss_mb * 1024 * 1024)),
+                "cpu_percent": 5.0,
+            }
+            self._nice = 0
+            self.suspended = False
+            self.terminated = False
+
+        def nice(self, val: int | None = None) -> int:
+            if val is not None:
+                self._nice = val
+            return self._nice
+
+        def suspend(self) -> None:
+            self.suspended = True
+
+        def resume(self) -> None:
+            self.suspended = False
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    fake_procs = {
+        1001: FakeProc(1001, "explorer.exe", 200),
+        1002: FakeProc(1002, "Code.exe", 900),
+        2001: FakeProc(2001, "chrome.exe", 2800),     # heavy ma NON closable -> deve scendere a throttle
+        2002: FakeProc(2002, "Discord.exe", 650),     # heavy E closable -> terminabile in mode=terminate
+        3001: FakeProc(3001, "ollama.exe", 400),      # LLM target -> boosted!
+    }
+
+    monkeypatch.setattr(opt, "_query_nvidia_smi", lambda: fake_gpu)
+    monkeypatch.setattr("psutil.process_iter", lambda attrs=None: list(fake_procs.values()))
+    monkeypatch.setattr("psutil.Process", lambda pid: fake_procs[pid])
+
+    # 1. Dry-run in mode=terminate: explorer e Code mai toccati; Discord -> terminate; Chrome -> throttle; Ollama -> boost
+    dry = opt.optimize(cfg, action=OptimizerAction.TERMINATE, dry_run=True)
+    affected_by_name = {r["name"]: r for r in dry["affected"]}
+    assert "explorer.exe" not in affected_by_name
+    assert "Code.exe" not in affected_by_name
+    assert affected_by_name["Discord.exe"]["planned_action"] == "terminate"
+    assert affected_by_name["chrome.exe"]["planned_action"] == "throttle"
+    assert any(b["name"] == "ollama.exe" for b in dry["boosted"])
+    assert fake_procs[2002].terminated is False
+
+    # 2. Apply in mode=suspend + restore(): sospende Discord e Chrome, potenzia Ollama, poi ripristina tutto
+    applied = opt.optimize(cfg, action=OptimizerAction.SUSPEND, dry_run=False)
+    assert applied["affected_count"] == 2
+    assert fake_procs[2001].suspended is True
+    assert fake_procs[2002].suspended is True
+    assert fake_procs[1001].suspended is False
+    assert fake_procs[1002].suspended is False
+
+    restored = opt.restore()
+    assert restored["restored_count"] >= 2
+    assert fake_procs[2001].suspended is False
+    assert fake_procs[2002].suspended is False
+

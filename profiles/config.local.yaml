@@ -62,6 +62,14 @@ output_budget:
   worker_think_thinking: true
   deep_thinking: true
 
+optimizer:
+  enabled: true
+  auto_optimize_on_start: false
+  default_action: "throttle"
+  min_free_vram_mb: 9000
+  min_free_ram_mb: 10000
+  boost_llm_priority: true
+
 residency:
   evict_worker_on_architect: true
   evict_worker_on_consult: true

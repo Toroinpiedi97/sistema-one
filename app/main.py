@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 import uuid
@@ -10,7 +11,7 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Query
 
 from app.backends.proxy import InferenceProxy, UpstreamStatusError
-from app.config import ConfigManager, System1Engine
+from app.config import ConfigManager, OptimizerAction, System1Engine
 from app.router.consult import ArchitectConsultant
 from app.router.heuristics import evaluate_tier0
 from app.router.inspector import is_sidecar_request
@@ -28,6 +29,7 @@ from app.schemas import (
 from app.state.residency import ResidencyManager
 from app.state.session_store import SessionStore
 from app.storage.telemetry import TelemetryDB
+from app.system.optimizer import ResourceOptimizer
 
 logging.basicConfig(
     level=logging.INFO,
@@ -40,6 +42,7 @@ sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
 tool_trimmer = CacheSafeToolTrimmer()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
+optimizer = ResourceOptimizer()
 
 http_client: httpx.AsyncClient
 residency: ResidencyManager
@@ -58,6 +61,24 @@ async def lifespan(_: FastAPI):
     proxy = InferenceProxy(http_client, residency, pruner, consultant, telemetry, tool_trimmer=tool_trimmer)
 
     cfg = cfg_manager.current
+    if cfg.optimizer.enabled:
+        if cfg.optimizer.auto_optimize_on_start:
+            opt_res = await asyncio.to_thread(optimizer.optimize, cfg.optimizer, dry_run=False)
+            logger.info(
+                "AI Focus Mode auto-avviato (%s): %d processi gestiti, %d LLM potenziati",
+                opt_res["requested_action"],
+                opt_res["affected_count"],
+                opt_res["boosted_count"],
+            )
+        else:
+            res_snap = await asyncio.to_thread(optimizer.scan_resources, cfg.optimizer, 10)
+            if res_snap["gpu"]["below_recommended_free_vram"]:
+                logger.warning(
+                    "VRAM libera bassa (%d/%d MB). Lancia POST /v1/admin/optimize o scripts/ai_focus.py!",
+                    res_snap["gpu"]["vram_free_mb"],
+                    res_snap["gpu"]["vram_total_mb"],
+                )
+
     if TierName.WORKER_FAST in cfg.tiers:
         await residency.ensure_ollama_worker_context(cfg.tiers[TierName.WORKER_FAST])
     await residency.warmup_system1(cfg.system1)
@@ -72,6 +93,8 @@ async def lifespan(_: FastAPI):
         cfg.tool_trimming.enabled,
     )
     yield
+    # Ripristina sempre eventuali processi sospesi/throttled allo spegnimento
+    await asyncio.to_thread(optimizer.restore)
     await http_client.aclose()
     telemetry.close()
 
@@ -257,3 +280,34 @@ async def reload_config() -> dict[str, Any]:
         "system1_checkpoint": new_cfg.system1.laya_checkpoint_path,
         "worker": new_cfg.tiers[TierName.WORKER_FAST].effective_model,
     }
+
+
+@app.get("/v1/admin/resources")
+async def get_resources(top_n: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    """Snapshot live di VRAM GPU, RAM, CPU e processi che sottraggono risorse agli LLM."""
+    return await asyncio.to_thread(optimizer.scan_resources, cfg_manager.current.optimizer, top_n)
+
+
+@app.post("/v1/admin/optimize")
+async def run_optimizer(
+    dry_run: bool = Query(default=True),
+    mode: OptimizerAction | None = Query(default=None),
+    boost_llms: bool | None = Query(default=None),
+) -> dict[str, Any]:
+    """Attiva AI Focus Mode (default dry_run=true per anteprima sicura)."""
+    cfg = cfg_manager.current.optimizer
+    if not cfg.enabled:
+        raise HTTPException(status_code=400, detail="Optimizer disabilitato in configurazione")
+    return await asyncio.to_thread(
+        optimizer.optimize,
+        cfg,
+        action=mode,
+        dry_run=dry_run,
+        boost_llms=boost_llms,
+    )
+
+
+@app.post("/v1/admin/optimize/restore")
+async def restore_optimizer() -> dict[str, Any]:
+    """Ripristina tutti i processi sospesi o throttled da AI Focus Mode."""
+    return await asyncio.to_thread(optimizer.restore)
