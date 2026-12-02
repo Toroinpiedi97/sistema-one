@@ -1,0 +1,218 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import time
+from collections import OrderedDict
+from dataclasses import dataclass, field
+from typing import Any
+
+from app.config import SessionConfig
+from app.router.inspector import classify_message
+from app.schemas import TierName, TurnKind, extract_message_text
+
+
+@dataclass
+class TurnObservation:
+    session_key: str
+    is_retry: bool
+    latest_error_sig: str | None
+    repeated_prev_error: bool
+    breaker_tripped: bool
+    breaker_reason: str | None
+    prev_request_id: str | None
+    sticky_tier: TierName
+    demoted_now: bool = False
+
+
+@dataclass
+class SessionState:
+    session_key: str
+    sticky_tier: TierName = TierName.WORKER_FAST
+    clean_turns_since_escalation: int = 0
+    consecutive_error_turns: int = 0
+    same_error_streak: int = 0
+    last_error_sig: str | None = None
+    last_msg_count: int = 0
+    last_tail_hash: str = ""
+    last_request_id: str | None = None
+    last_seen_ts: float = field(default_factory=time.monotonic)
+    total_consults: int = 0
+
+
+class SessionStore:
+    """Gestisce sessioni stateful con fingerprint collision-resistant, LRU/TTL e isteresi."""
+
+    def __init__(self, cfg: SessionConfig) -> None:
+        self._cfg = cfg
+        self._patterns = [re.compile(p) for p in cfg.error_patterns]
+        self._sessions: OrderedDict[str, SessionState] = OrderedDict()
+
+    def update_config(self, cfg: SessionConfig) -> None:
+        self._cfg = cfg
+        self._patterns = [re.compile(p) for p in cfg.error_patterns]
+
+    def _evict_expired(self, now: float) -> None:
+        expired = [k for k, v in self._sessions.items() if now - v.last_seen_ts > self._cfg.ttl_s]
+        for k in expired:
+            del self._sessions[k]
+        while len(self._sessions) > self._cfg.max_sessions:
+            self._sessions.popitem(last=False)
+
+    def derive_session_key(
+        self,
+        messages: list[dict[str, Any]],
+        explicit_session_id: str | None = None,
+    ) -> str:
+        if explicit_session_id:
+            return f"hdr:{explicit_session_id}"
+
+        # Hash sull'intero system prompt + primi 2 messaggi reali utente (evita collisioni sui prefissi comuni)
+        h = hashlib.blake2b(digest_size=12)
+        human_count = 0
+        for msg in messages:
+            kind = classify_message(msg)
+            if kind == TurnKind.SYSTEM:
+                h.update(b"sys:")
+                h.update(extract_message_text(msg).encode("utf-8", "ignore"))
+            elif kind == TurnKind.HUMAN_USER:
+                h.update(f"u{human_count}:".encode())
+                h.update(extract_message_text(msg).encode("utf-8", "ignore"))
+                human_count += 1
+                if human_count >= 2:
+                    break
+        if human_count == 0 and messages:
+            h.update(extract_message_text(messages[0]).encode("utf-8", "ignore"))
+        return h.hexdigest()
+
+    def extract_error_signature(self, text: str) -> str | None:
+        matched_lines: list[str] = []
+        for pattern in self._patterns:
+            m = pattern.search(text)
+            if m:
+                start = text.rfind("\n", 0, m.start()) + 1
+                end = text.find("\n", m.end())
+                line = text[start : len(text) if end == -1 else end].strip()
+                # Normalizza numeri di riga volatili/memory address per riconoscere lo stesso errore
+                normalized = re.sub(r"0x[0-9a-fA-F]+", "0xADDR", line)[:180]
+                matched_lines.append(normalized)
+        if not matched_lines:
+            return None
+        return hashlib.blake2b("|".join(matched_lines).encode("utf-8"), digest_size=6).hexdigest()
+
+    def observe_turn(
+        self,
+        messages: list[dict[str, Any]],
+        explicit_session_id: str | None = None,
+    ) -> TurnObservation:
+        now = time.monotonic()
+        self._evict_expired(now)
+
+        key = self.derive_session_key(messages, explicit_session_id)
+        state = self._sessions.get(key)
+        if state is None:
+            state = SessionState(session_key=key)
+            self._sessions[key] = state
+        else:
+            self._sessions.move_to_end(key)
+        state.last_seen_ts = now
+
+        msg_count = len(messages)
+        last_msg = messages[-1] if messages else {}
+        last_text = extract_message_text(last_msg)
+        tail_hash = hashlib.blake2b(last_text.encode("utf-8", "ignore"), digest_size=8).hexdigest()
+
+        # Guard anti-retry/rigenerazione: stessa lunghezza (o minore) e stessa coda -> non avanza contatori
+        is_retry = (msg_count <= state.last_msg_count) and (tail_hash == state.last_tail_hash)
+        prev_request_id = state.last_request_id
+
+        # Estrae eventuale errore SOLO dall'ultimo turno (mai rileggendo errori vecchi nella storia)
+        last_kind = classify_message(last_msg)
+        latest_error_sig: str | None = None
+        if last_kind in (TurnKind.TOOL_OUTPUT, TurnKind.HUMAN_USER):
+            latest_error_sig = self.extract_error_signature(last_text)
+
+        if is_retry:
+            return TurnObservation(
+                session_key=key,
+                is_retry=True,
+                latest_error_sig=latest_error_sig,
+                repeated_prev_error=False,
+                breaker_tripped=False,
+                breaker_reason=None,
+                prev_request_id=prev_request_id,
+                sticky_tier=state.sticky_tier,
+            )
+
+        repeated_prev_error = bool(latest_error_sig and latest_error_sig == state.last_error_sig)
+        breaker_tripped = False
+        breaker_reason: str | None = None
+        demoted_now = False
+
+        if latest_error_sig:
+            state.consecutive_error_turns += 1
+            state.clean_turns_since_escalation = 0
+            if repeated_prev_error:
+                state.same_error_streak += 1
+            else:
+                state.same_error_streak = 1
+                state.last_error_sig = latest_error_sig
+
+            if state.same_error_streak >= self._cfg.failure_threshold:
+                breaker_tripped = True
+                breaker_reason = f"Stesso errore ripetuto {state.same_error_streak} volte (sig={latest_error_sig})"
+            elif state.consecutive_error_turns >= self._cfg.failure_threshold + 1:
+                breaker_tripped = True
+                breaker_reason = f"{state.consecutive_error_turns} turni consecutivi in errore"
+        else:
+            state.consecutive_error_turns = 0
+            state.same_error_streak = 0
+            state.last_error_sig = None
+
+            # Isteresi: si scende da ARCHITECT_MOE solo dopo N turni puliti consecutivi
+            if state.sticky_tier == TierName.ARCHITECT_MOE:
+                state.clean_turns_since_escalation += 1
+                if state.clean_turns_since_escalation >= self._cfg.clean_turns_to_demote:
+                    state.sticky_tier = TierName.WORKER_FAST
+                    state.clean_turns_since_escalation = 0
+                    demoted_now = True
+
+        state.last_msg_count = msg_count
+        state.last_tail_hash = tail_hash
+
+        return TurnObservation(
+            session_key=key,
+            is_retry=False,
+            latest_error_sig=latest_error_sig,
+            repeated_prev_error=repeated_prev_error,
+            breaker_tripped=breaker_tripped,
+            breaker_reason=breaker_reason,
+            prev_request_id=prev_request_id,
+            sticky_tier=state.sticky_tier,
+            demoted_now=demoted_now,
+        )
+
+    def set_sticky_tier(self, session_key: str, tier: TierName) -> None:
+        state = self._sessions.get(session_key)
+        if state:
+            state.sticky_tier = tier
+            if tier == TierName.ARCHITECT_MOE:
+                state.clean_turns_since_escalation = 0
+
+    def record_request_id(self, session_key: str, request_id: str, consult_used: bool = False) -> None:
+        state = self._sessions.get(session_key)
+        if state:
+            state.last_request_id = request_id
+            if consult_used:
+                state.total_consults += 1
+                # Reset dello streak dopo il consulto per evitare consulti in loop sul turno successivo
+                state.same_error_streak = 0
+                state.consecutive_error_turns = 0
+
+    def snapshot_stats(self) -> dict[str, Any]:
+        return {
+            "active_sessions": len(self._sessions),
+            "sticky_architect_sessions": sum(
+                1 for s in self._sessions.values() if s.sticky_tier == TierName.ARCHITECT_MOE
+            ),
+        }

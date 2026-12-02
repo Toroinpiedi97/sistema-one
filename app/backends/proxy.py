@@ -1,0 +1,222 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack
+from typing import Any
+
+import httpx
+from fastapi.responses import JSONResponse, StreamingResponse
+
+from app.config import RouterConfig, TierConfig
+from app.router.consult import ArchitectConsultant
+from app.router.pruner import MonotonicContextPruner
+from app.schemas import (
+    ChatCompletionRequest,
+    ExecutionMode,
+    RouteDecision,
+    TierName,
+    sanitize_header_value,
+)
+from app.state.residency import ResidencyManager
+from app.storage.telemetry import TelemetryDB
+
+logger = logging.getLogger("sysrouter.proxy")
+
+
+class UpstreamStatusError(Exception):
+    def __init__(self, status_code: int, body: str) -> None:
+        super().__init__(f"HTTP {status_code}: {body}")
+        self.status_code = status_code
+        self.body = body
+
+
+class InferenceProxy:
+    def __init__(
+        self,
+        client: httpx.AsyncClient,
+        residency: ResidencyManager,
+        pruner: MonotonicContextPruner,
+        consultant: ArchitectConsultant,
+        telemetry: TelemetryDB,
+    ) -> None:
+        self._client = client
+        self._residency = residency
+        self._pruner = pruner
+        self._consultant = consultant
+        self._telemetry = telemetry
+
+    def _build_headers(
+        self,
+        request_id: str,
+        decision: RouteDecision,
+        tier_cfg: TierConfig,
+        fallback_used: bool,
+    ) -> dict[str, str]:
+        return {
+            "X-SysRouter-Request-Id": sanitize_header_value(request_id, 64),
+            "X-SysRouter-Decided-Tier": decision.decided_tier.value,
+            "X-SysRouter-Executed-Tier": decision.executed_tier.value,
+            "X-SysRouter-Mode": decision.mode.value,
+            "X-SysRouter-Model": sanitize_header_value(tier_cfg.effective_model, 80),
+            "X-SysRouter-Source": decision.source.value,
+            "X-SysRouter-Shadow": str(decision.shadow_active).lower(),
+            "X-SysRouter-P-Arch": f"{decision.p_architect:.3f}" if decision.p_architect is not None else "na",
+            "X-SysRouter-Latency-Ms": f"{decision.router_latency_ms:.1f}",
+            "X-SysRouter-Consult-Ms": f"{decision.consult_latency_ms:.1f}",
+            "X-SysRouter-Pruned-Tokens": str(decision.pruned_tokens),
+            "X-SysRouter-Vram-Switched": str(decision.vram_switched).lower(),
+            "X-SysRouter-Fallback": str(fallback_used).lower(),
+            "X-SysRouter-Reason": sanitize_header_value(decision.reason, 120),
+        }
+
+    async def execute(
+        self,
+        request_id: str,
+        session_key: str,
+        req: ChatCompletionRequest,
+        decision: RouteDecision,
+        cfg: RouterConfig,
+        prompt_tokens_est: int,
+        had_input_error: bool,
+    ) -> StreamingResponse | JSONResponse:
+        # 1. Potatura monotona prefix-cache safe
+        messages, pruned_tokens = self._pruner.apply(session_key, req.messages, cfg.pruning)
+        decision.pruned_tokens = pruned_tokens
+
+        # 2. Modalità Consulto (solo se non in shadow mode): breve giro su MoE -> iniezione su worker
+        if (
+            decision.mode == ExecutionMode.CONSULT_THEN_WORKER
+            and not decision.shadow_active
+            and TierName.ARCHITECT_MOE in cfg.tiers
+        ):
+            async with self._residency.acquire_tier(TierName.ARCHITECT_MOE, cfg, is_consult=True) as sw:
+                decision.vram_switched = decision.vram_switched or sw
+                advice, consult_ms = await self._consultant.consult(
+                    messages,
+                    cfg.tiers[TierName.ARCHITECT_MOE],
+                    cfg.consult,
+                )
+                decision.consult_latency_ms = consult_ms
+            if advice:
+                messages = self._consultant.inject_advice_into_last_turn(messages, advice)
+
+        # Registra inizio evento su SQLite
+        await self._telemetry.record_start(
+            request_id=request_id,
+            session_key=session_key,
+            decision=decision,
+            prompt_tokens_est=prompt_tokens_est,
+            had_input_error=had_input_error,
+        )
+
+        # 3. Esecuzione sul tier scelto con fallback automatico su 5xx / timeout / connect error
+        target_tier = decision.executed_tier
+        try:
+            return await self._dispatch_with_residency(
+                request_id, req, messages, target_tier, decision, cfg, fallback_used=False
+            )
+        except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError, UpstreamStatusError) as exc:
+            is_retryable_status = not isinstance(exc, UpstreamStatusError) or exc.status_code >= 500
+            if (
+                is_retryable_status
+                and target_tier == TierName.ARCHITECT_MOE
+                and TierName.WORKER_FAST in cfg.tiers
+            ):
+                logger.warning("Fallback su worker_fast da architect_moe (%s)", exc)
+                decision.executed_tier = TierName.WORKER_FAST
+                decision.reason = f"Fallback({type(exc).__name__}): {decision.reason}"
+                return await self._dispatch_with_residency(
+                    request_id, req, messages, TierName.WORKER_FAST, decision, cfg, fallback_used=True
+                )
+            await self._telemetry.record_finish(request_id, "upstream_error", None, 0.0, False, target_tier.value)
+            raise
+
+    async def _dispatch_with_residency(
+        self,
+        request_id: str,
+        req: ChatCompletionRequest,
+        messages: list[dict[str, Any]],
+        tier: TierName,
+        decision: RouteDecision,
+        cfg: RouterConfig,
+        fallback_used: bool,
+    ) -> StreamingResponse | JSONResponse:
+        tier_cfg = cfg.tiers[tier]
+        payload = req.model_dump(exclude_none=True)
+        payload["messages"] = messages
+        payload["model"] = tier_cfg.effective_model
+
+        url = f"{tier_cfg.base_url.rstrip('/')}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {tier_cfg.api_key}",
+            "Content-Type": "application/json",
+        }
+        timeout = httpx.Timeout(connect=5.0, read=tier_cfg.timeout_s, write=30.0, pool=10.0)
+        t_start = time.perf_counter()
+
+        # Usa AsyncExitStack così il lock di residenza resta attivo per tutta la durata dello stream SSE
+        stack = AsyncExitStack()
+        switched = await stack.enter_async_context(self._residency.acquire_tier(tier, cfg))
+        decision.vram_switched = decision.vram_switched or switched
+        diag_headers = self._build_headers(request_id, decision, tier_cfg, fallback_used)
+
+        if payload.get("stream"):
+            try:
+                upstream_req = self._client.build_request("POST", url, json=payload, headers=headers, timeout=timeout)
+                upstream_resp = await self._client.send(upstream_req, stream=True)
+                if upstream_resp.status_code >= 400:
+                    err_body = (await upstream_resp.aread()).decode("utf-8", "ignore")[:512]
+                    await upstream_resp.aclose()
+                    raise UpstreamStatusError(upstream_resp.status_code, err_body)
+            except Exception:
+                await stack.aclose()
+                raise
+
+            async def safe_byte_stream() -> AsyncIterator[bytes]:
+                ttft_ms: float | None = None
+                outcome = "ok"
+                try:
+                    async for chunk in upstream_resp.aiter_raw():
+                        if ttft_ms is None and chunk:
+                            ttft_ms = (time.perf_counter() - t_start) * 1000
+                        yield chunk
+                except asyncio.CancelledError:
+                    outcome = "client_cancelled"
+                    raise
+                except Exception as exc:
+                    outcome = "stream_aborted"
+                    logger.error("Stream interrotto a metà (%s): %s", tier.value, exc)
+                    # Bug 8 fix: emette un frame SSE di errore pulito invece di troncare silenziosamente
+                    err_frame = json.dumps(
+                        {"error": {"message": f"SysRouter stream interrupted: {exc}", "type": "upstream_stream_error"}}
+                    )
+                    yield f"\ndata: {err_frame}\n\ndata: [DONE]\n\n".encode()
+                finally:
+                    await upstream_resp.aclose()
+                    await stack.aclose()
+                    total_ms = (time.perf_counter() - t_start) * 1000
+                    await self._telemetry.record_finish(
+                        request_id, outcome, ttft_ms, total_ms, fallback_used, tier.value
+                    )
+
+            return StreamingResponse(
+                safe_byte_stream(),
+                media_type="text/event-stream",
+                headers={**diag_headers, "Cache-Control": "no-cache", "Connection": "keep-alive"},
+            )
+
+        # Modalità non-streaming
+        try:
+            resp = await self._client.post(url, json=payload, headers=headers, timeout=timeout)
+            if resp.status_code >= 400:
+                raise UpstreamStatusError(resp.status_code, resp.text[:512])
+            body = resp.json()
+            total_ms = (time.perf_counter() - t_start) * 1000
+            await self._telemetry.record_finish(request_id, "ok", total_ms, total_ms, fallback_used, tier.value)
+            return JSONResponse(content=body, headers=diag_headers)
+        finally:
+            await stack.aclose()

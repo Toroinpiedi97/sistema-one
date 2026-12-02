@@ -1,0 +1,13 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+sysrouter_telemetry.db*
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.DS_Store
