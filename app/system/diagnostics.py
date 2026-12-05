@@ -19,7 +19,9 @@ import yaml
 from app.config import ConfigManager
 from app.storage.telemetry import redact_secrets
 from app.system.gpu_controller import detect_vram_hogs, diagnose_gpu_health
+from app.system.model_fit import estimate_model_fit
 from app.system.optimizer import ResourceOptimizer
+from app.system.win_runtime import get_windows_commit_status
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 _RUNTIME_ARTIFACTS = (
@@ -85,6 +87,7 @@ def run_doctor(
     runtime_dir: Path = Path(".runtime"),
     verify_sha256: bool = False,
     strict: bool = False,
+    commit_reader: Any | None = None,
 ) -> dict[str, Any]:
     """Diagnostica pre-avvio completa: binario, GGUF/SHA256, porte, residui runtime, RAM, GPU e batteria."""
     preset = _load_preset(preset_path)
@@ -260,12 +263,59 @@ def run_doctor(
     else:
         checks.append({"name": "power_ac", "status": "PASS", "detail": "Alimentazione AC / desktop"})
 
+    # 8. Windows Commit Limit (RAM + pagefile -> previene crash silenziosi 0xC0000409)
+    commit_info = get_windows_commit_status(raw_reader=commit_reader)
+    commit_avail_gib: float | None = None
+    if commit_info is not None:
+        commit_avail_gib = commit_info["commit_avail_gib"]
+        min_commit_gib = max(min_ram_gib, 8.0)
+        if commit_avail_gib < min_commit_gib:
+            checks.append(
+                {
+                    "name": "win_commit_limit",
+                    "status": "WARN",
+                    "detail": (
+                        f"Commit Windows residuo {commit_avail_gib:.2f}/{commit_info['commit_limit_gib']:.2f} GiB "
+                        f"< {min_commit_gib:.1f} GiB (aumenta pagefile o chiudi app per evitare 0xC0000409)"
+                    ),
+                }
+            )
+        else:
+            checks.append(
+                {
+                    "name": "win_commit_limit",
+                    "status": "PASS",
+                    "detail": f"Commit Windows residuo {commit_avail_gib:.2f}/{commit_info['commit_limit_gib']:.2f} GiB",
+                }
+            )
+
+    # 9. Stima reale Fit Memoria & KV (Qwen4 10 full-attn + 30 GDN + Engram mmap)
+    vram_free_gib = (gpu.vram_free_mb / 1024.0) if gpu.available else None
+    fit = estimate_model_fit(
+        preset,
+        chosen,
+        vram_free_gib=vram_free_gib,
+        ram_free_gib=free_ram_gib,
+        commit_avail_gib=commit_avail_gib,
+    )
+    fit_status = "PASS" if fit["fit_label"] == "fits" else "WARN"
+    fit_detail = (
+        f"{fit['fit_text']} | ctx={fit['context_tokens']} ({fit['kv_type']}) "
+        f"KV={fit['kv_cache_gib']:.2f} GiB + GDN={fit['gdn_state_gib']:.2f} GiB | "
+        f"margine RAM={fit['ram_headroom_gib']:.1f} GiB"
+    )
+    if fit["warnings"]:
+        fit_detail += " | " + "; ".join(fit["warnings"])
+    checks.append({"name": "model_fit", "status": fit_status, "detail": fit_detail})
+
     has_fail = any(c["status"] == "FAIL" for c in checks)
     has_warn = any(c["status"] == "WARN" for c in checks)
     exit_code = 1 if (has_fail or (strict and has_warn)) else 0
     return {
         "variant": chosen,
         "checks": checks,
+        "model_fit": fit,
+        "commit": commit_info,
         "has_fail": has_fail,
         "has_warn": has_warn,
         "exit_code": exit_code,

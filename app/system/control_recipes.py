@@ -7,11 +7,15 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import httpx
 import psutil
 
 from app.config import ConfigManager
+from app.security import resolve_admin_token
 from app.system.diagnostics import _RUNTIME_ARTIFACTS, _is_pid_alive, _is_port_free, _load_preset
+from app.system.model_fit import estimate_model_fit
 from app.system.optimizer import ResourceOptimizer
+from app.system.win_runtime import get_windows_commit_status
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DEFAULT_PRESET = _REPO_ROOT / "profiles" / "models" / "qwen4_35b_a3b.yaml"
@@ -106,11 +110,32 @@ def detect_installed_variants(
     }
 
 
+def _fetch_live_telemetry(router_base_url: str, rt_dir: Path) -> dict[str, Any] | None:
+    """Legge /v1/admin/live-telemetry lato server (il token admin non viene mai esposto al browser)."""
+    token = resolve_admin_token(token_file=rt_dir / "admin.token")
+    if not token:
+        return None
+    try:
+        resp = httpx.get(
+            f"{router_base_url.rstrip('/')}/v1/admin/live-telemetry",
+            params={"limit": 8},
+            headers={"Authorization": f"Bearer {token}"},
+            timeout=0.8,
+        )
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
+
+
 def get_system_state(
     preset_path: Path = DEFAULT_PRESET,
     *,
     runtime_dir: Path | None = None,
     models_dir_override: Path | None = None,
+    commit_reader: Any | None = None,
 ) -> dict[str, Any]:
     preset = _load_preset(preset_path)
     rt_dir = runtime_dir or Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime"))
@@ -153,20 +178,26 @@ def get_system_state(
     ram_total_gib = round(vm.total / (1024**3), 2)
 
     gpu_info: dict[str, Any] | None = None
+    vram_free_gib: float | None = None
     try:
         gpu = ResourceOptimizer()._query_nvidia_smi()
-        if gpu is not None:
+        if gpu is not None and getattr(gpu, "available", False):
+            vram_free_gib = gpu.vram_free_mb / 1024.0
             gpu_info = {
                 "name": gpu.name,
                 "temp_c": gpu.temp_c,
-                "vram_used_mib": gpu.memory_used_mb,
-                "vram_total_mib": gpu.memory_total_mb,
+                "vram_used_mib": gpu.vram_used_mb,
+                "vram_free_mib": gpu.vram_free_mb,
+                "vram_total_mib": gpu.vram_total_mb,
                 "power_draw_w": gpu.power_draw_w,
                 "power_limit_w": gpu.power_limit_w,
                 "pstate": gpu.pstate,
             }
     except Exception:
         gpu_info = None
+
+    commit_info = get_windows_commit_status(raw_reader=commit_reader)
+    commit_avail_gib = commit_info["commit_avail_gib"] if commit_info is not None else None
 
     on_battery: bool | None = None
     try:
@@ -177,6 +208,21 @@ def get_system_state(
         on_battery = None
 
     model_info = detect_installed_variants(preset_path, models_dir_override=models_dir_override)
+    for var_row in model_info["variants"]:
+        var_row["fit"] = estimate_model_fit(
+            preset,
+            str(var_row["name"]),
+            vram_free_gib=vram_free_gib,
+            ram_free_gib=ram_free_gib,
+            commit_avail_gib=commit_avail_gib,
+        )
+    active_fit = estimate_model_fit(
+        preset,
+        str(model_info["active_variant"]),
+        vram_free_gib=vram_free_gib,
+        ram_free_gib=ram_free_gib,
+        commit_avail_gib=commit_avail_gib,
+    )
     runtime_artifacts = [name for name in _RUNTIME_ARTIFACTS if (rt_dir / name).exists()]
 
     if not model_info["active_variant_installed"]:
@@ -187,6 +233,7 @@ def get_system_state(
         suggested_recipe_id = "start_coding"
 
     router_base_url = f"http://{router_host}:{router_port}"
+    live_telemetry = _fetch_live_telemetry(router_base_url, rt_dir) if engine_running else None
     return {
         "preset_path": str(preset_path),
         "preset_name": str(preset.get("name", "qwen4-35b-a3b")),
@@ -203,6 +250,9 @@ def get_system_state(
         "ram_free_gib": ram_free_gib,
         "ram_total_gib": ram_total_gib,
         "gpu": gpu_info,
+        "commit": commit_info,
+        "model_fit": active_fit,
+        "live_telemetry": live_telemetry,
         "on_battery": on_battery,
         "suggested_recipe_id": suggested_recipe_id,
         **model_info,

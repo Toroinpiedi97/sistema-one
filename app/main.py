@@ -30,8 +30,10 @@ from app.schemas import (
 from app.security import require_admin_auth
 from app.state.residency import ResidencyManager
 from app.state.session_store import SessionStore
+from app.storage.live_ring import LiveTelemetryRing
 from app.storage.telemetry import TelemetryDB
 from app.system.optimizer import ResourceOptimizer
+from app.system.win_runtime import KeepAwake
 
 logging.basicConfig(
     level=logging.INFO,
@@ -44,6 +46,7 @@ sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
 tool_trimmer = CacheSafeToolTrimmer()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
+live_ring = LiveTelemetryRing(maxlen=32)
 optimizer = ResourceOptimizer(state_path=cfg_manager.current.optimizer.state_file)
 
 
@@ -58,16 +61,27 @@ residency: ResidencyManager
 system1: System1Classifier
 consultant: ArchitectConsultant
 proxy: InferenceProxy
+keep_awake: KeepAwake | None = None
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http_client, residency, system1, consultant, proxy
+    global http_client, residency, system1, consultant, proxy, keep_awake
     http_client = httpx.AsyncClient(limits=httpx.Limits(max_connections=40, max_keepalive_connections=20))
     residency = ResidencyManager(http_client)
     system1 = System1Classifier(http_client)
     consultant = ArchitectConsultant(http_client)
-    proxy = InferenceProxy(http_client, residency, pruner, consultant, telemetry, tool_trimmer=tool_trimmer)
+    keep_awake = KeepAwake.create(enabled=True)
+    proxy = InferenceProxy(
+        http_client,
+        residency,
+        pruner,
+        consultant,
+        telemetry,
+        tool_trimmer=tool_trimmer,
+        live_ring=live_ring,
+        keep_awake=keep_awake,
+    )
 
     cfg = cfg_manager.current
     if cfg.optimizer.enabled:
@@ -104,6 +118,8 @@ async def lifespan(_: FastAPI):
     yield
     # Ripristina sempre eventuali processi sospesi/throttled allo spegnimento
     await asyncio.to_thread(optimizer.restore)
+    if keep_awake is not None:
+        keep_awake.close()
     await http_client.aclose()
     telemetry.close()
 
@@ -330,6 +346,12 @@ async def run_optimizer(body: OptimizeRequest | None = None) -> dict[str, Any]:
 async def restore_optimizer() -> dict[str, Any]:
     """Ripristina tutti i processi sospesi o throttled da AI Focus Mode."""
     return await asyncio.to_thread(optimizer.restore)
+
+
+@admin_router.get("/live-telemetry")
+async def get_live_telemetry(limit: int = Query(default=12, ge=1, le=32)) -> dict[str, Any]:
+    """Anello in-memory degli ultimi turni (solo metriche numeriche, zero prompt o segreti)."""
+    return live_ring.snapshot(limit=limit)
 
 
 app.include_router(admin_router)

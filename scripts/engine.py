@@ -55,6 +55,12 @@ from app.system.gpu_controller import (
     diagnose_gpu_health,
 )
 from app.system.optimizer import ResourceOptimizer
+from app.system.win_runtime import (
+    KeepAwake,
+    WindowsJobController,
+    disable_power_throttling,
+    get_windows_commit_status,
+)
 from scripts.setup_model import DEFAULT_PRESET, load_preset, resolve_variant
 
 RUNTIME_DIR = Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime"))
@@ -64,85 +70,6 @@ LOCK_FILE = RUNTIME_DIR / "engine.lock"
 STOP_FILE = RUNTIME_DIR / "engine.stop"
 ADMIN_TOKEN_FILE = RUNTIME_DIR / "admin.token"
 GPU_STATE_FILE = RUNTIME_DIR / "gpu_state.json"
-
-
-class _WindowsJobObject:
-    """Wrapper minimale per Windows Job Object con KILL_ON_JOB_CLOSE (zero processi orfani)."""
-
-    def __init__(self) -> None:
-        self._handle: int | None = None
-        if platform.system().lower() != "windows":
-            return
-        try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            job = kernel32.CreateJobObjectW(None, None)
-            if not job:
-                return
-
-            class JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
-                _fields_ = [
-                    ("PerProcessUserTimeLimit", ctypes.c_int64),
-                    ("PerJobUserTimeLimit", ctypes.c_int64),
-                    ("LimitFlags", ctypes.c_uint32),
-                    ("MinimumWorkingSetSize", ctypes.c_size_t),
-                    ("MaximumWorkingSetSize", ctypes.c_size_t),
-                    ("ActiveProcessLimit", ctypes.c_uint32),
-                    ("Affinity", ctypes.c_size_t),
-                    ("PriorityClass", ctypes.c_uint32),
-                    ("SchedulingClass", ctypes.c_uint32),
-                ]
-
-            class IO_COUNTERS(ctypes.Structure):
-                _fields_ = [(name, ctypes.c_uint64) for name in (
-                    "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
-                    "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
-                )]
-
-            class JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
-                _fields_ = [
-                    ("BasicLimitInformation", JOBOBJECT_BASIC_LIMIT_INFORMATION),
-                    ("IoInfo", IO_COUNTERS),
-                    ("ProcessMemoryLimit", ctypes.c_size_t),
-                    ("JobMemoryLimit", ctypes.c_size_t),
-                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                    ("PeakJobMemoryUsed", ctypes.c_size_t),
-                ]
-
-            info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
-            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
-            ok = kernel32.SetInformationJobObject(
-                job, 9, ctypes.byref(info), ctypes.sizeof(info)
-            )
-            if ok:
-                self._handle = int(job)
-            else:
-                kernel32.CloseHandle(job)
-        except Exception:
-            self._handle = None
-
-    def assign(self, pid: int) -> None:
-        if not self._handle or platform.system().lower() != "windows":
-            return
-        try:
-            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
-            PROCESS_SET_QUOTA = 0x0100
-            PROCESS_TERMINATE = 0x0001
-            proc_handle = kernel32.OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, False, pid)
-            if proc_handle:
-                try:
-                    kernel32.AssignProcessToJobObject(self._handle, proc_handle)
-                finally:
-                    kernel32.CloseHandle(proc_handle)
-        except Exception:
-            pass
-
-    def close(self) -> None:
-        if self._handle and platform.system().lower() == "windows":
-            try:
-                ctypes.windll.kernel32.CloseHandle(self._handle)  # type: ignore[attr-defined]
-            except Exception:
-                pass
-            self._handle = None
 
 
 def _is_port_free(host: str, port: int) -> bool:
@@ -388,6 +315,15 @@ def _run_preflight(
             "Usa --focus o chiudi app pesanti."
         )
 
+    commit_info = get_windows_commit_status()
+    if commit_info is not None:
+        min_commit_gib = max(min_ram_gib, 8.0)
+        if commit_info["commit_avail_gib"] < min_commit_gib:
+            warnings.append(
+                f"Windows Commit Limit residuo {commit_info['commit_avail_gib']:.2f}/{commit_info['commit_limit_gib']:.2f} GiB "
+                f"< {min_commit_gib:.1f} GiB (rischio crash silenzioso 0xC0000409: aumenta il pagefile o chiudi app)."
+            )
+
     min_vram_gib = float(preflight.get("min_free_vram_gib", 0.0))
     if min_vram_gib > 0:
         gpu = ResourceOptimizer()._query_nvidia_smi()
@@ -591,7 +527,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     focus_active = False
     gpu_profile_applied = False
     admin_token_created = False
-    job = _WindowsJobObject()
+    disable_power_throttling()
+    job = WindowsJobController()
     llama_proc: subprocess.Popen[Any] | None = None
     router_proc: subprocess.Popen[Any] | None = None
     llama_log_f = None
@@ -666,8 +603,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             popen_kwargs["start_new_session"] = True
 
         print(f"[Engine] Avvio llama-server ({chosen_variant}) su {llama_url} ...")
-        llama_proc = subprocess.Popen(_exec_cmd(llama_cmd), **popen_kwargs)
-        job.assign(llama_proc.pid)
+        llama_proc = job.start_contained(_exec_cmd(llama_cmd), **popen_kwargs)
 
         if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
             raise RuntimeError(
@@ -703,8 +639,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 router_kwargs["start_new_session"] = True
 
             print(f"[Engine] Avvio router Sistema One su http://{router_cfg.host}:{router_cfg.port} ...")
-            router_proc = subprocess.Popen(router_cmd, **router_kwargs)
-            job.assign(router_proc.pid)
+            router_proc = job.start_contained(router_cmd, **router_kwargs)
             router_health_url = f"http://{router_cfg.host}:{router_cfg.port}/health"
             if not _wait_health(router_health_url, timeout_s=30.0, proc=router_proc):
                 raise RuntimeError(
@@ -799,8 +734,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         print(f"[Watchdog] Riavvio llama-server ({restarts_used}/{max_restarts})...", file=sys.stderr)
                         _stop_subprocess(llama_proc)
                         time.sleep(watchdog_backoff)
-                        llama_proc = subprocess.Popen(_exec_cmd(llama_cmd), **popen_kwargs)
-                        job.assign(llama_proc.pid)
+                        llama_proc = job.start_contained(_exec_cmd(llama_cmd), **popen_kwargs)
                         if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
                             print("[Watchdog] Riavvio llama-server fallito.", file=sys.stderr)
                             return 1
@@ -1129,6 +1063,15 @@ def _evaluate_bench_gates(
 
 
 def cmd_bench(args: argparse.Namespace) -> int:
+    ka = KeepAwake.create(enabled=True)
+    try:
+        with ka.hold():
+            return _cmd_bench_impl(args)
+    finally:
+        ka.close()
+
+
+def _cmd_bench_impl(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
     gates = preset.get("bench_gates", {})
     base_url = args.url.rstrip("/")
@@ -1252,6 +1195,18 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 def cmd_tune(args: argparse.Namespace) -> int:
     """Mini auto-tuner offline su tune_grid: misura tok/s e RAM/VRAM senza riscrivere il preset."""
+    disable_power_throttling()
+    ka = KeepAwake.create(enabled=True)
+    tune_job = WindowsJobController()
+    try:
+        with ka.hold():
+            return _cmd_tune_impl(args, tune_job)
+    finally:
+        tune_job.close()
+        ka.close()
+
+
+def _cmd_tune_impl(args: argparse.Namespace, tune_job: WindowsJobController) -> int:
     preset = load_preset(args.preset)
     tune_grid = preset.get("tune_grid") or {}
     if not tune_grid:
@@ -1295,7 +1250,7 @@ def cmd_tune(args: argparse.Namespace) -> int:
         err_msg = ""
 
         try:
-            proc = subprocess.Popen(
+            proc = tune_job.start_contained(
                 _exec_cmd(cmd),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
@@ -1412,16 +1367,21 @@ def cmd_doctor(args: argparse.Namespace) -> int:
 
 def cmd_soak(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
-    report = run_soak(
-        args.url,
-        args.model,
-        turns=args.turns,
-        gates=preset.get("bench_gates", {}),
-        skip_tool_tests=args.skip_tool_tests,
-        min_free_ram_gib=args.min_ram_gib,
-        min_free_vram_gib=args.min_vram_gib,
-        api_key=os.getenv("LLAMA_API_KEY") or None,
-    )
+    ka = KeepAwake.create(enabled=True)
+    try:
+        with ka.hold():
+            report = run_soak(
+                args.url,
+                args.model,
+                turns=args.turns,
+                gates=preset.get("bench_gates", {}),
+                skip_tool_tests=args.skip_tool_tests,
+                min_free_ram_gib=args.min_ram_gib,
+                min_free_vram_gib=args.min_vram_gib,
+                api_key=os.getenv("LLAMA_API_KEY") or None,
+            )
+    finally:
+        ka.close()
     print_soak_report(report)
     return int(report["exit_code"])
 

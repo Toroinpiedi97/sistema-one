@@ -445,6 +445,14 @@ def _render_webui_html(token: str) -> str:
       <div class="grid" id="sec-model"></div>
     </section>
 
+    <section id="sec-live-wrap" style="display:none;">
+      <h2>Inferenza Live (Anello In-Memory)</h2>
+      <div class="console">
+        <div class="metrics" id="live-metrics" style="margin-bottom:8px;"></div>
+        <pre id="live-recent" style="max-height:140px;">Nessun turno completato ancora.</pre>
+      </div>
+    </section>
+
     <section>
       <h2>Console Operazioni Live</h2>
       <div class="console">
@@ -489,9 +497,18 @@ def _render_webui_html(token: str) -> str:
       const ramPill = el("div", {{class: "pill"}}, `RAM libera: ${{state.ram_free_gib}}/${{state.ram_total_gib}} GiB`);
       box.append(enginePill, modelPill, ramPill);
 
+      if (state.model_fit) {{
+        const fitCls = state.model_fit.fit_label === "fits" ? "pill on" : "pill warn";
+        box.append(el("div", {{class: fitCls}},
+          `Fit: ${{state.model_fit.fit_text}} (KV ${{state.model_fit.kv_cache_gib}} GiB)`));
+      }}
       if (state.gpu) {{
         const gpuText = `GPU: ${{state.gpu.temp_c ?? "?"}}°C · VRAM ${{state.gpu.vram_used_mib ?? "?"}}/${{state.gpu.vram_total_mib ?? "?"}} MiB`;
         box.append(el("div", {{class: "pill"}}, gpuText));
+      }}
+      if (state.commit) {{
+        box.append(el("div", {{class: "pill"}},
+          `Commit Win: ${{state.commit.commit_avail_gib}}/${{state.commit.commit_limit_gib}} GiB`));
       }}
       if (state.on_battery === true) {{
         box.append(el("div", {{class: "pill warn"}}, "A batteria"));
@@ -507,6 +524,37 @@ def _render_webui_html(token: str) -> str:
         }}
       }};
       box.append(copyBtn);
+    }}
+
+    function renderLiveTelemetry(state) {{
+      const wrap = document.getElementById("sec-live-wrap");
+      const live = state.live_telemetry;
+      if (!state.engine_running || !live) {{
+        wrap.style.display = "none";
+        return;
+      }}
+      wrap.style.display = "block";
+      const m = document.getElementById("live-metrics");
+      m.innerHTML = "";
+      m.append(
+        el("div", {{class: live.active_requests > 0 ? "pill on" : "pill"}}, `Richieste attive: ${{live.active_requests}}`),
+        el("div", {{class: "pill"}}, `Ultimo TPS: ${{live.last_decode_tps ?? "n/d"}} tok/s`),
+        el("div", {{class: "pill"}}, `Media TPS: ${{live.avg_decode_tps ?? "n/d"}} tok/s`),
+        el("div", {{class: "pill"}}, `Cache Hit: ${{live.avg_cache_hit_ratio !== null ? (live.avg_cache_hit_ratio * 100).toFixed(1) + "%" : "n/d"}}`),
+        el("div", {{class: "pill"}}, `Turni completati: ${{live.total_completed}}`)
+      );
+      const recentEl = document.getElementById("live-recent");
+      if (!live.recent || live.recent.length === 0) {{
+        recentEl.textContent = "Nessun turno completato ancora.";
+      }} else {{
+        recentEl.textContent = live.recent.slice(0, 6).map(r => {{
+          const tps = r.decode_tps !== null ? `${{r.decode_tps}} tok/s` : "n/d";
+          const hit = r.cache_hit_ratio !== null ? `${{(r.cache_hit_ratio * 100).toFixed(0)}}%` : "n/d";
+          const ttft = r.ttft_ms !== null ? `${{Math.round(r.ttft_ms)}}ms` : "n/d";
+          const tag = r.sidecar ? " [sidecar]" : "";
+          return `${{r.req_id}} | ${{r.outcome}} | TPS=${{tps}} | cache=${{hit}} | TTFT=${{ttft}}${{tag}}`;
+        }}).join("\\n");
+      }}
     }}
 
     function renderRecipes(recipes, job) {{
@@ -564,6 +612,7 @@ def _render_webui_html(token: str) -> str:
       const data = await resp.json();
       currentState = data.state;
       renderMetrics(data.state);
+      renderLiveTelemetry(data.state);
       renderRecipes(data.recipes, data.job);
       renderJob(data.job);
     }}
@@ -789,9 +838,11 @@ def run_cli_wizard(
             output_fn(f"Motore : ATTIVO  -> URL IDE: {state['engine_url']} (model: {state['model_name']})")
         else:
             output_fn("Motore : FERMO")
+        fit = state.get("model_fit")
+        fit_str = f" · Fit: {fit.get('fit_text')} (KV {fit.get('kv_cache_gib')} GiB)" if isinstance(fit, dict) else ""
         output_fn(
             f"Modello: {state['active_variant']} "
-            f"({'pronto su disco' if installed else 'non scaricato'})"
+            f"({'pronto su disco' if installed else 'non scaricato'}){fit_str}"
         )
         gpu = state.get("gpu")
         gpu_str = (
@@ -801,6 +852,14 @@ def run_cli_wizard(
         )
         batt_str = " | [A BATTERIA]" if state.get("on_battery") is True else ""
         output_fn(f"Risorse: RAM libera {state['ram_free_gib']}/{state['ram_total_gib']} GiB{gpu_str}{batt_str}")
+        live = state.get("live_telemetry")
+        if running and isinstance(live, dict):
+            tps_s = f"{live['avg_decode_tps']} tok/s" if live.get("avg_decode_tps") is not None else "n/d"
+            hit_s = f"{live['avg_cache_hit_ratio'] * 100:.1f}%" if live.get("avg_cache_hit_ratio") is not None else "n/d"
+            output_fn(
+                f"Live   : attive={live.get('active_requests', 0)} | TPS medio={tps_s} | "
+                f"cache_hit={hit_s} | turni={live.get('total_completed', 0)}"
+            )
 
         rec_coding = " (Consigliato)" if (installed and not running) else ""
         rec_stop = " (Consigliato)" if running else ""

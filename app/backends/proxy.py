@@ -28,8 +28,10 @@ from app.schemas import (
     sanitize_header_value,
 )
 from app.state.residency import ResidencyManager
+from app.storage.live_ring import LiveTelemetryRing
 from app.storage.telemetry import TelemetryDB
 from app.system.optimizer import GpuSnapshot, ResourceOptimizer
+from app.system.win_runtime import KeepAwake
 
 logger = logging.getLogger("sysrouter.proxy")
 
@@ -127,6 +129,8 @@ class InferenceProxy:
         telemetry: TelemetryDB,
         tool_trimmer: CacheSafeToolTrimmer | None = None,
         resource_probe: Callable[[], tuple[GpuSnapshot | None, float, bool]] | None = None,
+        live_ring: LiveTelemetryRing | None = None,
+        keep_awake: KeepAwake | None = None,
     ) -> None:
         self._client = client
         self._residency = residency
@@ -135,6 +139,8 @@ class InferenceProxy:
         self._telemetry = telemetry
         self._tool_trimmer = tool_trimmer or CacheSafeToolTrimmer()
         self._resource_probe = resource_probe or _default_resource_probe
+        self._live_ring = live_ring
+        self._keep_awake = keep_awake
         self._low_tps_streak: int = 0
         self._last_tps_diagnosis: list[str] = []
 
@@ -358,7 +364,48 @@ class InferenceProxy:
 
         # Usa AsyncExitStack così il lock di residenza resta attivo per tutta la durata dello stream SSE
         stack = AsyncExitStack()
-        switched = await stack.enter_async_context(self._residency.acquire_tier(tier, cfg))
+        is_sidecar = decision.source == RoutingSource.SIDECAR_BYPASS
+        if self._keep_awake is not None:
+            self._keep_awake.acquire()
+        if self._live_ring is not None:
+            self._live_ring.request_started()
+
+        released_lifecycle = False
+
+        def _release_lifecycle(
+            outcome_val: str,
+            decode_tps_val: float | None = None,
+            ttft_val: float | None = None,
+            cache_hit_val: float | None = None,
+            prompt_n_val: int | None = None,
+            cache_n_val: int | None = None,
+        ) -> None:
+            nonlocal released_lifecycle
+            if released_lifecycle:
+                return
+            released_lifecycle = True
+            if self._live_ring is not None:
+                self._live_ring.request_finished(
+                    request_id=request_id,
+                    outcome=outcome_val,
+                    tier=tier.value,
+                    decode_tps=decode_tps_val,
+                    ttft_ms=ttft_val,
+                    cache_hit_ratio=cache_hit_val,
+                    prompt_tokens=prompt_n_val,
+                    cache_tokens=cache_n_val,
+                    is_sidecar=is_sidecar,
+                    low_tps_streak=self._low_tps_streak,
+                    tps_diagnosis=self._last_tps_diagnosis,
+                )
+            if self._keep_awake is not None:
+                self._keep_awake.release()
+
+        try:
+            switched = await stack.enter_async_context(self._residency.acquire_tier(tier, cfg))
+        except Exception:
+            _release_lifecycle("upstream_error")
+            raise
         decision.vram_switched = decision.vram_switched or switched
         diag_headers = self._build_headers(request_id, decision, tier_cfg, fallback_used)
 
@@ -372,6 +419,7 @@ class InferenceProxy:
                     raise UpstreamStatusError(upstream_resp.status_code, err_body)
             except Exception:
                 await stack.aclose()
+                _release_lifecycle("upstream_error")
                 raise
 
             ttft_ms: float | None = None
@@ -384,25 +432,41 @@ class InferenceProxy:
                 if finalized:
                     return
                 finalized = True
+                prompt_n: int | None = None
+                cache_n: int | None = None
+                decode_tps: float | None = None
+                cache_hit_ratio: float | None = None
                 with anyio.CancelScope(shield=True):
                     try:
-                        await upstream_resp.aclose()
+                        try:
+                            await upstream_resp.aclose()
+                        finally:
+                            await stack.aclose()
+                        total_ms = (time.perf_counter() - t_start) * 1000
+                        prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
+                        cache_hit_ratio = await self._observe_tps(
+                            request_id, cfg, prompt_n, cache_n, decode_tps, ttft_ms
+                        )
+                        await self._telemetry.record_finish(
+                            request_id,
+                            outcome,
+                            ttft_ms,
+                            total_ms,
+                            fallback_used,
+                            tier.value,
+                            prompt_tokens_real=prompt_n,
+                            cache_tokens=cache_n,
+                            decode_tps=decode_tps,
+                        )
                     finally:
-                        await stack.aclose()
-                    total_ms = (time.perf_counter() - t_start) * 1000
-                    prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
-                    await self._observe_tps(request_id, cfg, prompt_n, cache_n, decode_tps, ttft_ms)
-                    await self._telemetry.record_finish(
-                        request_id,
-                        outcome,
-                        ttft_ms,
-                        total_ms,
-                        fallback_used,
-                        tier.value,
-                        prompt_tokens_real=prompt_n,
-                        cache_tokens=cache_n,
-                        decode_tps=decode_tps,
-                    )
+                        _release_lifecycle(
+                            outcome,
+                            decode_tps_val=decode_tps,
+                            ttft_val=ttft_ms,
+                            cache_hit_val=cache_hit_ratio,
+                            prompt_n_val=prompt_n,
+                            cache_n_val=cache_n,
+                        )
 
             async def safe_byte_stream() -> AsyncIterator[bytes]:
                 nonlocal ttft_ms, outcome
@@ -448,29 +512,46 @@ class InferenceProxy:
             )
 
         # Modalità non-streaming
+        non_stream_outcome = "upstream_error"
+        prompt_n_ns: int | None = None
+        cache_n_ns: int | None = None
+        decode_tps_ns: float | None = None
+        cache_hit_ns: float | None = None
+        total_ms_ns: float | None = None
         try:
             resp = await self._client.post(url, json=payload, headers=headers, timeout=timeout)
             if resp.status_code >= 400:
                 raise UpstreamStatusError(resp.status_code, resp.text[:512])
             body = resp.json()
-            total_ms = (time.perf_counter() - t_start) * 1000
-            prompt_n, cache_n, decode_tps = _extract_llama_timings(body)
-            cache_hit_ratio = await self._observe_tps(request_id, cfg, prompt_n, cache_n, decode_tps, total_ms)
-            if decode_tps is not None:
-                diag_headers["X-SysRouter-Decode-TPS"] = f"{decode_tps:.2f}"
-            if cache_hit_ratio is not None:
-                diag_headers["X-SysRouter-Cache-Hit"] = f"{cache_hit_ratio:.4f}"
+            total_ms_ns = (time.perf_counter() - t_start) * 1000
+            prompt_n_ns, cache_n_ns, decode_tps_ns = _extract_llama_timings(body)
+            cache_hit_ns = await self._observe_tps(
+                request_id, cfg, prompt_n_ns, cache_n_ns, decode_tps_ns, total_ms_ns
+            )
+            if decode_tps_ns is not None:
+                diag_headers["X-SysRouter-Decode-TPS"] = f"{decode_tps_ns:.2f}"
+            if cache_hit_ns is not None:
+                diag_headers["X-SysRouter-Cache-Hit"] = f"{cache_hit_ns:.4f}"
             await self._telemetry.record_finish(
                 request_id,
                 "ok",
-                total_ms,
-                total_ms,
+                total_ms_ns,
+                total_ms_ns,
                 fallback_used,
                 tier.value,
-                prompt_tokens_real=prompt_n,
-                cache_tokens=cache_n,
-                decode_tps=decode_tps,
+                prompt_tokens_real=prompt_n_ns,
+                cache_tokens=cache_n_ns,
+                decode_tps=decode_tps_ns,
             )
+            non_stream_outcome = "ok"
             return JSONResponse(content=body, headers=diag_headers)
         finally:
             await stack.aclose()
+            _release_lifecycle(
+                non_stream_outcome,
+                decode_tps_val=decode_tps_ns,
+                ttft_val=total_ms_ns,
+                cache_hit_val=cache_hit_ns,
+                prompt_n_val=prompt_n_ns,
+                cache_n_val=cache_n_ns,
+            )
