@@ -90,6 +90,79 @@ def find_hf_cli() -> list[str]:
     )
 
 
+def list_variants(
+    preset_path: Path,
+    models_dir_override: Path | None = None,
+) -> tuple[Path, list[dict[str, Any]]]:
+    preset = load_preset(preset_path)
+    models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
+    default_name = str(preset.get("default_variant") or "")
+    rows: list[dict[str, Any]] = []
+    for name, raw_var in preset["variants"].items():
+        var = dict(raw_var)
+        target = models_dir / str(var["filename"])
+        present = target.is_file()
+        actual_gb = round(target.stat().st_size / (1000 ** 3), 2) if present else None
+        rows.append(
+            {
+                "variant": name,
+                "default": name == default_name,
+                "repo_id": str(var["repo_id"]),
+                "filename": str(var["filename"]),
+                "expected_size_gb": float(var.get("expected_size_gb", 0.0)),
+                "present": present,
+                "actual_size_gb": actual_gb,
+            }
+        )
+    return models_dir, rows
+
+
+def _print_variants_table(models_dir: Path, rows: list[dict[str, Any]]) -> None:
+    print(f"=== Varianti preset ({models_dir}) ===")
+    print(f"{'VARIANTE':14s} | {'ATTESO':>8s} | {'STATO':18s} | {'FILE'}")
+    print("-" * 88)
+    for r in rows:
+        name = f"{r['variant']}*" if r["default"] else r["variant"]
+        exp_str = f"{r['expected_size_gb']:.1f} GB"
+        stato = f"PRESENTE ({r['actual_size_gb']:.1f} GB)" if r["present"] else "assente"
+        print(f"{name:14s} | {exp_str:>8s} | {stato:18s} | {r['filename']}")
+
+
+def find_replaceable_files(
+    preset: dict[str, Any],
+    keep_variant: str,
+    models_dir: Path,
+) -> list[Path]:
+    keep_filename = str(preset["variants"][keep_variant]["filename"])
+    seen: set[str] = set()
+    targets: list[Path] = []
+    for var in preset["variants"].values():
+        fname = str(var["filename"])
+        if fname == keep_filename or fname in seen:
+            continue
+        seen.add(fname)
+        candidate = models_dir / fname
+        if candidate.is_file():
+            targets.append(candidate)
+    return targets
+
+
+def replace_other_preset_variants(
+    preset: dict[str, Any],
+    keep_variant: str,
+    models_dir: Path,
+) -> tuple[list[Path], float]:
+    """Rimuove solo altri file GGUF dichiarati nello stesso preset, preservando file esterni."""
+    removed: list[Path] = []
+    freed_gb = 0.0
+    for target in find_replaceable_files(preset, keep_variant, models_dir):
+        size_gb = target.stat().st_size / (1000 ** 3)
+        target.unlink()
+        removed.append(target)
+        freed_gb += size_gb
+    return removed, round(freed_gb, 2)
+
+
 def download_and_verify(
     preset_path: Path,
     variant_name: str | None = None,
@@ -98,6 +171,7 @@ def download_and_verify(
     verify_only: bool = False,
     skip_sha256: bool = False,
     include_vision: bool = False,
+    replace_others: bool = False,
 ) -> Path:
     preset = load_preset(preset_path)
     chosen, var = resolve_variant(preset, variant_name)
@@ -108,6 +182,12 @@ def download_and_verify(
 
     expected_size_gb = float(var.get("expected_size_gb", 0.0))
     margin_gb = float(preset.get("preflight", {}).get("min_disk_margin_gb", 5.0))
+
+    if replace_others and not verify_only:
+        removed, freed_gb = replace_other_preset_variants(preset, chosen, models_dir)
+        if removed:
+            names = ", ".join(p.name for p in removed)
+            print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
 
     if not verify_only and not target_file.exists():
         ok_disk, free_gb = check_disk_space(models_dir, expected_size_gb, margin_gb)
@@ -170,12 +250,40 @@ def main() -> None:
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
     parser.add_argument("--variant", type=str, default=None, help="Variante nel preset (es. iq4_xs, q4_k_m, base_iq4_xs)")
     parser.add_argument("--models-dir", type=Path, default=None, help="Directory di destinazione override")
+    parser.add_argument("--list", action="store_true", help="Elenca le varianti del preset e lo stato su disco")
+    parser.add_argument(
+        "--replace",
+        action="store_true",
+        help="Elimina le altre quant dello stesso preset prima del download (strategia 1 alla volta)",
+    )
+    parser.add_argument("-y", "--yes", action="store_true", help="Conferma --replace senza prompt interattivo")
     parser.add_argument("--verify-only", action="store_true", help="Non scarica: verifica solo il file già presente")
     parser.add_argument("--skip-sha256", action="store_true", help="Salta verifica SHA256 (sconsigliato)")
     parser.add_argument("--vision", action="store_true", help="Non escludere file mmproj")
     args = parser.parse_args()
 
     try:
+        if args.list:
+            models_dir, rows = list_variants(args.preset, models_dir_override=args.models_dir)
+            _print_variants_table(models_dir, rows)
+            return
+
+        if args.replace and not args.verify_only:
+            preset = load_preset(args.preset)
+            chosen, _ = resolve_variant(preset, args.variant)
+            models_dir = args.models_dir or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
+            candidates = find_replaceable_files(preset, chosen, models_dir)
+            if candidates and not args.yes:
+                names = ", ".join(c.name for c in candidates)
+                if not sys.stdin.isatty():
+                    raise RuntimeError(
+                        f"--replace richiede conferma interattiva o `--yes` (trovati: {names})."
+                    )
+                ans = input(f"Rimuovere {len(candidates)} file del preset ({names})? [s/N]: ").strip().lower()
+                if ans not in ("s", "si", "sì", "y", "yes"):
+                    print("Operazione annullata dall'utente.")
+                    return
+
         path = download_and_verify(
             args.preset,
             args.variant,
@@ -183,6 +291,7 @@ def main() -> None:
             verify_only=args.verify_only,
             skip_sha256=args.skip_sha256,
             include_vision=args.vision,
+            replace_others=args.replace,
         )
         print(f"Modello pronto: {path}")
     except Exception as exc:

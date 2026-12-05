@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import platform
+import re
 import shlex
 import shutil
 import signal
@@ -36,7 +37,7 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.config import ConfigManager
+from app.config import ConfigManager, OptimizerAction
 from app.system.optimizer import ResourceOptimizer
 from scripts.setup_model import DEFAULT_PRESET, load_preset, resolve_variant
 
@@ -44,6 +45,7 @@ RUNTIME_DIR = _REPO_ROOT / ".runtime"
 LOGS_DIR = _REPO_ROOT / "logs"
 PID_FILE = RUNTIME_DIR / "engine.pid"
 LOCK_FILE = RUNTIME_DIR / "engine.lock"
+STOP_FILE = RUNTIME_DIR / "engine.stop"
 
 
 class _WindowsJobObject:
@@ -169,6 +171,86 @@ def _read_pid_state(pid_file: Path | None = None) -> dict[str, Any] | None:
         return None
 
 
+def _parse_lock_owner(lock_path: Path) -> tuple[int | None, float | None]:
+    try:
+        raw = lock_path.read_text(encoding="utf-8").strip()
+        if not raw:
+            return None, None
+        if raw.startswith("{"):
+            data = json.loads(raw)
+            pid = data.get("pid")
+            ctime = data.get("create_time")
+            return (int(pid) if pid is not None else None), (float(ctime) if ctime is not None else None)
+        return int(raw), None
+    except Exception:
+        return None, None
+
+
+def _acquire_lock(lock_file: Path | None = None) -> Path:
+    """Acquisisce il file di lock in modo atomico (O_CREAT | O_EXCL) con recovery per lock stantii."""
+    target = lock_file or LOCK_FILE
+    target.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps({"pid": os.getpid(), "create_time": _safe_create_time(os.getpid())})
+
+    for attempt in range(2):
+        try:
+            fd = os.open(str(target), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            try:
+                os.write(fd, payload.encode("utf-8"))
+            finally:
+                os.close(fd)
+            return target
+        except FileExistsError:
+            owner_pid, owner_ctime = _parse_lock_owner(target)
+            if owner_pid is not None and _proc_matches(owner_pid, owner_ctime) is not None:
+                raise RuntimeError(
+                    f"Motore già attivo o avvio in corso (lock detenuto da PID {owner_pid}). "
+                    "Usa `scripts/engine.py down` prima di riavviare."
+                )
+            if attempt == 0:
+                try:
+                    target.unlink()
+                except FileNotFoundError:
+                    pass
+                continue
+            raise RuntimeError(f"Impossibile acquisire lock atomico su {target}: avvio concorrente rilevato.")
+
+    raise RuntimeError(f"Impossibile acquisire lock atomico su {target}.")
+
+
+def _parse_llama_build(version_output: str) -> int | None:
+    """Estrae il numero di build dall'output di `llama-server --version`."""
+    if not version_output:
+        return None
+    m = re.search(r"(?:version|build)\s*[:=]\s*b?(\d+)", version_output, re.IGNORECASE)
+    if m:
+        return int(m.group(1))
+    m_b = re.search(r"\bb(\d{4,6})\b", version_output, re.IGNORECASE)
+    if m_b:
+        return int(m_b.group(1))
+    return None
+
+
+def _check_llama_build(binary: str, min_build: int) -> tuple[bool, int | None, str]:
+    """Verifica che la build di llama-server rispetti min_build."""
+    try:
+        proc = subprocess.run(
+            [binary, "--version"],
+            capture_output=True,
+            text=True,
+            timeout=5.0,
+            check=False,
+        )
+        combined = "\n".join(p for p in (proc.stdout, proc.stderr) if p).strip()
+        first_line = combined.splitlines()[0].strip() if combined else ""
+        build = _parse_llama_build(combined)
+        if build is None:
+            return True, None, first_line or "non rilevabile"
+        return build >= min_build, build, first_line
+    except Exception as exc:
+        return True, None, f"non rilevabile ({exc})"
+
+
 def build_llama_command(
     preset: dict[str, Any],
     variant_name: str | None = None,
@@ -246,7 +328,9 @@ def _run_preflight(
     *,
     direct: bool,
     router_port: int,
+    llama_bin: str | None = None,
     skip_preflight: bool = False,
+    strict_preflight: bool = False,
 ) -> None:
     if not model_path.exists():
         raise RuntimeError(
@@ -264,15 +348,44 @@ def _run_preflight(
     if skip_preflight:
         return
 
+    warnings: list[str] = []
     preflight = preset.get("preflight", {})
     min_ram_gib = float(preflight.get("min_free_ram_gib", 0.0))
     free_ram_gib = psutil.virtual_memory().available / (1024 ** 3)
     if min_ram_gib > 0 and free_ram_gib < min_ram_gib:
-        print(
-            f"[AVVISO] RAM libera attuale {free_ram_gib:.2f} GiB < soglia consigliata {min_ram_gib:.2f} GiB. "
-            "Usa --focus o chiudi app pesanti.",
-            file=sys.stderr,
+        warnings.append(
+            f"RAM libera attuale {free_ram_gib:.2f} GiB < soglia consigliata {min_ram_gib:.2f} GiB. "
+            "Usa --focus o chiudi app pesanti."
         )
+
+    min_vram_gib = float(preflight.get("min_free_vram_gib", 0.0))
+    if min_vram_gib > 0:
+        gpu = ResourceOptimizer()._query_nvidia_smi()
+        if gpu.available:
+            free_vram_gib = gpu.vram_free_mb / 1024.0
+            if free_vram_gib < min_vram_gib:
+                warnings.append(
+                    f"VRAM libera attuale {free_vram_gib:.2f} GiB < soglia consigliata {min_vram_gib:.2f} GiB "
+                    f"({gpu.name})."
+                )
+
+    min_build = int(preset.get("min_llama_build", 0) or 0)
+    if min_build > 0 and llama_bin:
+        resolved_bin = llama_bin if Path(llama_bin).exists() else shutil.which(llama_bin)
+        if resolved_bin:
+            ok_build, found_build, desc = _check_llama_build(resolved_bin, min_build)
+            if found_build is None:
+                warnings.append(f"Build llama-server non rilevabile ({desc}); consigliata >= b{min_build}.")
+            elif not ok_build:
+                warnings.append(
+                    f"Build llama-server rilevata b{found_build} < minima consigliata b{min_build}."
+                )
+
+    for w in warnings:
+        print(f"[AVVISO] {w}", file=sys.stderr)
+
+    if strict_preflight and warnings:
+        raise RuntimeError("Preflight fallito (--strict-preflight): " + " | ".join(warnings))
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -294,16 +407,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
         return 1
 
-    _run_preflight(
-        preset,
-        model_path,
-        direct=args.direct,
-        router_port=router_cfg.port,
-        skip_preflight=args.skip_preflight,
-    )
-
-    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
-    LOCK_FILE.write_text(str(os.getpid()), encoding="utf-8")
+    _acquire_lock()
 
     optimizer = ResourceOptimizer(state_path=router_cfg.optimizer.state_file)
     focus_active = False
@@ -323,13 +427,27 @@ def cmd_run(args: argparse.Namespace) -> int:
         signal.signal(signal.SIGTERM, _handle_stop)
 
     try:
+        if STOP_FILE.exists():
+            STOP_FILE.unlink()
+
         if args.focus and router_cfg.optimizer.enabled:
-            res = optimizer.optimize(router_cfg.optimizer, dry_run=False)
+            focus_action = OptimizerAction(args.focus_mode) if args.focus_mode else None
+            res = optimizer.optimize(router_cfg.optimizer, action=focus_action, dry_run=False)
             focus_active = True
             print(
                 f"[AI Focus] Attivato ({res['requested_action']}): "
                 f"{res['affected_count']} app gestite, {res['boosted_count']} LLM potenziati"
             )
+
+        _run_preflight(
+            preset,
+            model_path,
+            direct=args.direct,
+            router_port=router_cfg.port,
+            llama_bin=llama_cmd[0],
+            skip_preflight=args.skip_preflight,
+            strict_preflight=getattr(args, "strict_preflight", False),
+        )
 
         llama_host = str(preset.get("llama_host", "127.0.0.1"))
         llama_port = int(preset.get("llama_port", 8081))
@@ -412,6 +530,9 @@ def cmd_run(args: argparse.Namespace) -> int:
         print(f"[Engine] OPERATIVO -> {endpoint}/v1  (Ctrl+C o `engine.py down` per spegnere)")
 
         while not stopping:
+            if STOP_FILE.exists():
+                stopping = True
+                break
             if llama_proc.poll() is not None:
                 print(
                     f"[Engine] llama-server terminato inattesamente (exit={llama_proc.returncode}). Arresto pulito.",
@@ -441,7 +562,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f.close()
                 except Exception:
                     pass
-        for p in (PID_FILE, LOCK_FILE):
+        for p in (PID_FILE, LOCK_FILE, STOP_FILE):
             try:
                 if p.exists():
                     p.unlink()
@@ -473,6 +594,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         run_cmd.extend(["--variant", args.variant])
     if args.focus:
         run_cmd.append("--focus")
+    if getattr(args, "focus_mode", None):
+        run_cmd.extend(["--focus-mode", args.focus_mode])
     if args.direct:
         run_cmd.append("--direct")
     if args.llama_bin:
@@ -481,6 +604,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         run_cmd.extend(["--models-dir", str(args.models_dir)])
     if args.skip_preflight:
         run_cmd.append("--skip-preflight")
+    if getattr(args, "strict_preflight", False):
+        run_cmd.append("--strict-preflight")
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     sup_log = _open_rotated_log(LOGS_DIR / "supervisor.log")
@@ -530,13 +655,21 @@ def cmd_down(_args: argparse.Namespace) -> int:
         state_file = str(state.get("ai_focus_state_file") or state_file)
         sup = _proc_matches(state.get("supervisor_pid"), state.get("supervisor_create_time"))
         if sup is not None:
-            print(f"[Engine] Arresto supervisore PID {sup.pid}...")
+            print(f"[Engine] Arresto ordinato supervisore PID {sup.pid}...")
             try:
-                sup.terminate()
-                sup.wait(timeout=15.0)
+                STOP_FILE.parent.mkdir(parents=True, exist_ok=True)
+                STOP_FILE.write_text("stop\n", encoding="utf-8")
+                sup.wait(timeout=12.0)
             except psutil.TimeoutExpired:
-                sup.kill()
-                sup.wait(timeout=5.0)
+                print("[Engine] Timeout stop ordinato, fallback terminazione diretta...", file=sys.stderr)
+                try:
+                    sup.terminate()
+                    sup.wait(timeout=8.0)
+                except psutil.TimeoutExpired:
+                    sup.kill()
+                    sup.wait(timeout=5.0)
+                except Exception:
+                    pass
             except Exception:
                 pass
 
@@ -552,7 +685,7 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 except Exception:
                     pass
 
-        for p in (PID_FILE, LOCK_FILE):
+        for p in (PID_FILE, LOCK_FILE, STOP_FILE):
             try:
                 if p.exists():
                     p.unlink()
@@ -560,6 +693,11 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 pass
     else:
         print("[Engine] Nessun engine.pid attivo trovato.")
+        if STOP_FILE.exists():
+            try:
+                STOP_FILE.unlink()
+            except Exception:
+                pass
 
     # Ripristina sempre eventuali processi salvati su disco da AI Focus Mode (cross-processo / post-crash)
     opt = ResourceOptimizer(state_path=state_file)
@@ -585,7 +723,7 @@ def cmd_status(args: argparse.Namespace) -> int:
 
     state = _read_pid_state()
     running = bool(state and _proc_matches(state.get("supervisor_pid"), state.get("supervisor_create_time")))
-    print(f"=== Sistema One Engine Status ===")
+    print("=== Sistema One Engine Status ===")
     print(f"Stato      : {'ATTIVO' if running else 'SPENTO'}")
     print(f"Preset     : {args.preset.name} (variante: {chosen})")
     print(f"Modello    : {model_path} ({'presente' if model_path.exists() else 'MANCANTE'})")
@@ -605,13 +743,61 @@ def cmd_status(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sample_resources(opt: ResourceOptimizer) -> tuple[int | None, float]:
+    gpu = opt._query_nvidia_smi()
+    vram_used_mb = gpu.vram_used_mb if gpu.available else None
+    ram_free_gib = psutil.virtual_memory().available / (1024 ** 3)
+    return vram_used_mb, ram_free_gib
+
+
+def _evaluate_bench_gates(
+    metrics: dict[str, Any],
+    gates: dict[str, Any],
+) -> list[tuple[str, bool, str]]:
+    min_decode = float(gates.get("min_decode_tps", 20.0))
+    max_ttft_cached = float(gates.get("max_ttft_cached_s", 5.0))
+    max_ttft_cold_16k = float(gates.get("max_ttft_cold_16k_s", 60.0))
+    min_cache_hit = float(gates.get("min_cache_hit_ratio", 0.80))
+
+    avg_decode = metrics.get("avg_decode_tps")
+    avg_cached = metrics.get("avg_ttft_cached_s")
+    cold_16k = metrics.get("ttft_cold_16k_s")
+    cache_hit = metrics.get("avg_cache_hit_long")
+
+    return [
+        (
+            "decode_tps",
+            avg_decode is not None and avg_decode >= min_decode,
+            f"{avg_decode:.1f} tok/s (soglia >= {min_decode:.1f})" if avg_decode is not None else "dato mancante",
+        ),
+        (
+            "ttft_cached",
+            avg_cached is not None and avg_cached <= max_ttft_cached,
+            f"{avg_cached:.2f} s (soglia <= {max_ttft_cached:.1f} s)" if avg_cached is not None else "dato mancante",
+        ),
+        (
+            "ttft_cold_16k",
+            cold_16k is not None and cold_16k <= max_ttft_cold_16k,
+            f"{cold_16k:.2f} s (soglia <= {max_ttft_cold_16k:.1f} s)" if cold_16k is not None else "dato mancante",
+        ),
+        (
+            "cache_hit_ratio",
+            cache_hit is not None and cache_hit >= min_cache_hit,
+            f"{cache_hit * 100.0:.1f}% (soglia >= {min_cache_hit * 100.0:.0f}%)"
+            if cache_hit is not None
+            else "dato mancante",
+        ),
+    ]
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
     gates = preset.get("bench_gates", {})
     base_url = args.url.rstrip("/")
     chat_url = f"{base_url}/v1/chat/completions"
+    runs = max(2, int(args.runs))
 
-    print(f"=== Sistema One Benchmark ({chat_url}) ===")
+    print(f"=== Sistema One Benchmark ({chat_url}, {runs} run per profilo: 1 cold + {runs - 1} cached) ===")
     # 1. Warmup
     print("Warmup...")
     httpx.post(
@@ -633,11 +819,21 @@ def cmd_bench(args: argparse.Namespace) -> int:
         ("16kt", base_block * 640),
     ]
 
+    opt = ResourceOptimizer()
+    all_decode_tps: list[float] = []
+    all_cached_ttfts: list[float] = []
+    long_cache_ratios: list[float] = []
+    ttft_cold_16k_s: float | None = None
+    peak_vram_used_mb: int | None = None
+    min_ram_free_gib: float | None = None
+
     for label, ctx_text in profiles:
-        ttfts: list[float] = []
+        cold_ttft_s: float | None = None
+        cached_ttfts: list[float] = []
         decode_tps_list: list[float] = []
         cache_ratios: list[float] = []
-        for run_idx in range(1, args.runs + 1):
+
+        for run_idx in range(1, runs + 1):
             t0 = time.perf_counter()
             prompt = f"Analizza brevemente questo codice ({label}):\n```python\n{ctx_text}\n```\nTurno {run_idx}: indica la complessità."
             resp = httpx.post(
@@ -659,27 +855,61 @@ def cmd_bench(args: argparse.Namespace) -> int:
             prompt_ms = float(timings.get("prompt_ms", 0) or 0)
             pred_tps = float(timings.get("predicted_per_second", 0) or 0)
             ttft_s = (prompt_ms / 1000.0) if prompt_ms > 0 else elapsed
-            ttfts.append(ttft_s)
+
+            if run_idx == 1:
+                cold_ttft_s = ttft_s
+                if label == "16kt":
+                    ttft_cold_16k_s = ttft_s
+            else:
+                cached_ttfts.append(ttft_s)
+                all_cached_ttfts.append(ttft_s)
+                total_in = prompt_n + cache_n
+                if total_in > 0:
+                    ratio = cache_n / total_in
+                    cache_ratios.append(ratio)
+                    if label in ("4kt", "16kt"):
+                        long_cache_ratios.append(ratio)
+
             if pred_tps > 0:
                 decode_tps_list.append(pred_tps)
-            total_in = prompt_n + cache_n
-            if run_idx > 1 and total_in > 0:
-                cache_ratios.append(cache_n / total_in)
+                all_decode_tps.append(pred_tps)
 
-        avg_ttft = sum(ttfts) / len(ttfts)
+            vram_used_mb, ram_free_gib = _sample_resources(opt)
+            if vram_used_mb is not None:
+                peak_vram_used_mb = vram_used_mb if peak_vram_used_mb is None else max(peak_vram_used_mb, vram_used_mb)
+            min_ram_free_gib = ram_free_gib if min_ram_free_gib is None else min(min_ram_free_gib, ram_free_gib)
+
+        avg_cached = (sum(cached_ttfts) / len(cached_ttfts)) if cached_ttfts else 0.0
         avg_tps = (sum(decode_tps_list) / len(decode_tps_list)) if decode_tps_list else 0.0
         avg_cache = (sum(cache_ratios) / len(cache_ratios) * 100.0) if cache_ratios else 0.0
         print(
-            f"[{label:4s}] TTFT={avg_ttft:5.2f}s | Decode={avg_tps:5.1f} tok/s | "
-            f"Cache hit (t+1)={avg_cache:5.1f}%"
+            f"[{label:4s}] Cold TTFT={cold_ttft_s or 0.0:5.2f}s | Cached TTFT={avg_cached:5.2f}s | "
+            f"Decode={avg_tps:5.1f} tok/s | Cache hit (t+1)={avg_cache:5.1f}%"
         )
 
-    print(
-        f"Soglie target (Q4): decode >= {gates.get('min_decode_tps', 20.0)} tok/s | "
-        f"TTFT cache <= {gates.get('max_ttft_cached_s', 5.0)}s | "
-        f"TTFT 16K cold <= {gates.get('max_ttft_cold_16k_s', 60.0)}s"
-    )
-    return 0
+    metrics = {
+        "avg_decode_tps": (sum(all_decode_tps) / len(all_decode_tps)) if all_decode_tps else None,
+        "avg_ttft_cached_s": (sum(all_cached_ttfts) / len(all_cached_ttfts)) if all_cached_ttfts else None,
+        "ttft_cold_16k_s": ttft_cold_16k_s,
+        "avg_cache_hit_long": (sum(long_cache_ratios) / len(long_cache_ratios)) if long_cache_ratios else None,
+    }
+    results = _evaluate_bench_gates(metrics, gates)
+
+    vram_str = f"{peak_vram_used_mb} MB" if peak_vram_used_mb is not None else "N/D"
+    ram_str = f"{min_ram_free_gib:.2f} GiB" if min_ram_free_gib is not None else "N/D"
+    print(f"Risorse durante bench -> Picco VRAM usata: {vram_str} | RAM libera minima: {ram_str}")
+    print("--- Verdetto Gate Q4 ---")
+    all_passed = True
+    for name, passed, detail in results:
+        tag = "PASS" if passed else "FAIL"
+        if not passed:
+            all_passed = False
+        print(f"  [{tag}] {name:16s}: {detail}")
+    print(f"Esito complessivo: {'PASS' if all_passed else 'FAIL'}")
+
+    if all_passed or getattr(args, "no_gate", False):
+        return 0
+    return 2
 
 
 def main() -> None:
@@ -694,9 +924,20 @@ def main() -> None:
     for name, help_text in (("run", "Avvia in foreground (supervisore)"), ("up", "Avvia in background e attende /health")):
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--focus", action="store_true", help="Attiva AI Focus Mode (ripristinato automaticamente su down)")
+        p.add_argument(
+            "--focus-mode",
+            choices=["throttle", "suspend", "terminate"],
+            default=None,
+            help="Modalità AI Focus da applicare quando --focus è attivo",
+        )
         p.add_argument("--direct", action="store_true", help="Solo llama-server senza proxy FastAPI")
         p.add_argument("--startup-timeout", type=float, default=180.0)
         p.add_argument("--skip-preflight", action="store_true")
+        p.add_argument(
+            "--strict-preflight",
+            action="store_true",
+            help="Blocca l'avvio se uno qualsiasi dei check RAM/VRAM/build emette avvisi",
+        )
 
     sub.add_parser("down", help="Spegne ordinatamente motore, llama-server e ripristina AI Focus")
 
@@ -707,6 +948,7 @@ def main() -> None:
     p_b.add_argument("--url", type=str, default="http://127.0.0.1:8081")
     p_b.add_argument("--model", type=str, default="qwen4-35b-a3b")
     p_b.add_argument("--runs", type=int, default=3)
+    p_b.add_argument("--no-gate", action="store_true", help="Restituisce exit code 0 anche se un gate Q4 fallisce")
 
     args = parser.parse_args()
     try:

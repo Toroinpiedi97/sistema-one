@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.config import RouterConfig, RoutingMode, ThinkingParamMode, TierConfig
+from app.config import BackendKind, RouterConfig, RoutingMode, ThinkingParamMode, TierConfig
 from app.router.consult import ArchitectConsultant
 from app.router.pruner import MonotonicContextPruner
 from app.router.tool_trimmer import CacheSafeToolTrimmer
@@ -20,6 +20,7 @@ from app.schemas import (
     ComplexityClass,
     ExecutionMode,
     RouteDecision,
+    RoutingSource,
     TierName,
     sanitize_header_value,
 )
@@ -34,6 +35,44 @@ class UpstreamStatusError(Exception):
         super().__init__(f"HTTP {status_code}: {body}")
         self.status_code = status_code
         self.body = body
+
+
+def _extract_llama_timings(data: dict[str, Any]) -> tuple[int | None, int | None, float | None]:
+    """Estrae prompt_n, cache_n e predicted_per_second dai timings di llama-server."""
+    timings = data.get("timings")
+    if not isinstance(timings, dict):
+        return None, None, None
+    raw_prompt = timings.get("prompt_n")
+    raw_cache = timings.get("cache_n")
+    raw_tps = timings.get("predicted_per_second")
+
+    prompt_n = int(raw_prompt) if isinstance(raw_prompt, (int, float)) else None
+    cache_n = int(raw_cache) if isinstance(raw_cache, (int, float)) else None
+    decode_tps = round(float(raw_tps), 2) if isinstance(raw_tps, (int, float)) else None
+    return prompt_n, cache_n, decode_tps
+
+
+def _extract_timings_from_sse_tail(tail_bytes: bytes) -> tuple[int | None, int | None, float | None]:
+    """Scandisce la coda degli ultimi chunk SSE per estrarre i timings finali di llama-server."""
+    if not tail_bytes:
+        return None, None, None
+    text = tail_bytes.decode("utf-8", errors="ignore")
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        payload_str = stripped[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload_str)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            prompt_n, cache_n, decode_tps = _extract_llama_timings(obj)
+            if prompt_n is not None or cache_n is not None or decode_tps is not None:
+                return prompt_n, cache_n, decode_tps
+    return None, None, None
 
 
 class InferenceProxy:
@@ -222,6 +261,9 @@ class InferenceProxy:
             payload["tools"] = trimmed_tools
 
         self._apply_budget_and_thinking(payload, decision, tier_cfg)
+        if tier_cfg.backend == BackendKind.LLAMA_CPP and decision.source == RoutingSource.SIDECAR_BYPASS:
+            # Protegge lo slot -np 1 Gated DeltaNet dalla sovrascrittura causata dai sidecar IDE
+            payload["cache_prompt"] = False
 
         url = f"{tier_cfg.base_url.rstrip('/')}/chat/completions"
         headers = {
@@ -253,10 +295,15 @@ class InferenceProxy:
             async def safe_byte_stream() -> AsyncIterator[bytes]:
                 ttft_ms: float | None = None
                 outcome = "ok"
+                tail_buf = bytearray()
                 try:
                     async for chunk in upstream_resp.aiter_raw():
                         if ttft_ms is None and chunk:
                             ttft_ms = (time.perf_counter() - t_start) * 1000
+                        if chunk:
+                            tail_buf.extend(chunk)
+                            if len(tail_buf) > 8192:
+                                del tail_buf[:-8192]
                         yield chunk
                 except asyncio.CancelledError:
                     outcome = "client_cancelled"
@@ -273,8 +320,17 @@ class InferenceProxy:
                     await upstream_resp.aclose()
                     await stack.aclose()
                     total_ms = (time.perf_counter() - t_start) * 1000
+                    prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
                     await self._telemetry.record_finish(
-                        request_id, outcome, ttft_ms, total_ms, fallback_used, tier.value
+                        request_id,
+                        outcome,
+                        ttft_ms,
+                        total_ms,
+                        fallback_used,
+                        tier.value,
+                        prompt_tokens_real=prompt_n,
+                        cache_tokens=cache_n,
+                        decode_tps=decode_tps,
                     )
 
             return StreamingResponse(
@@ -290,7 +346,18 @@ class InferenceProxy:
                 raise UpstreamStatusError(resp.status_code, resp.text[:512])
             body = resp.json()
             total_ms = (time.perf_counter() - t_start) * 1000
-            await self._telemetry.record_finish(request_id, "ok", total_ms, total_ms, fallback_used, tier.value)
+            prompt_n, cache_n, decode_tps = _extract_llama_timings(body)
+            await self._telemetry.record_finish(
+                request_id,
+                "ok",
+                total_ms,
+                total_ms,
+                fallback_used,
+                tier.value,
+                prompt_tokens_real=prompt_n,
+                cache_tokens=cache_n,
+                decode_tps=decode_tps,
+            )
             return JSONResponse(content=body, headers=diag_headers)
         finally:
             await stack.aclose()

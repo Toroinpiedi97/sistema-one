@@ -43,6 +43,9 @@ class TelemetryDB:
                     ttft_ms REAL,
                     total_latency_ms REAL,
                     prompt_tokens_est INTEGER NOT NULL,
+                    prompt_tokens_real INTEGER,
+                    cache_tokens INTEGER,
+                    decode_tps REAL,
                     pruned_tokens INTEGER NOT NULL,
                     saved_tool_tokens INTEGER NOT NULL DEFAULT 0,
                     vram_switched INTEGER NOT NULL,
@@ -69,6 +72,9 @@ class TelemetryDB:
                 ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
                 ("abstained", "INTEGER NOT NULL DEFAULT 0"),
                 ("saved_tool_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("prompt_tokens_real", "INTEGER"),
+                ("cache_tokens", "INTEGER"),
+                ("decode_tps", "REAL"),
             ]
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -153,13 +159,17 @@ class TelemetryDB:
         total_latency_ms: float,
         fallback_used: bool,
         executed_tier: str,
+        prompt_tokens_real: int | None = None,
+        cache_tokens: int | None = None,
+        decode_tps: float | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
                 """
                 UPDATE routing_events
                 SET outcome_status = ?, ttft_ms = ?, total_latency_ms = ?,
-                    fallback_used = ?, executed_tier = ?
+                    fallback_used = ?, executed_tier = ?,
+                    prompt_tokens_real = ?, cache_tokens = ?, decode_tps = ?
                 WHERE request_id = ?
                 """,
                 (
@@ -168,6 +178,9 @@ class TelemetryDB:
                     round(total_latency_ms, 2),
                     int(fallback_used),
                     executed_tier,
+                    prompt_tokens_real,
+                    cache_tokens,
+                    round(decode_tps, 2) if decode_tps is not None else None,
                     request_id,
                 ),
             )
@@ -181,6 +194,9 @@ class TelemetryDB:
         total_latency_ms: float,
         fallback_used: bool,
         executed_tier: str,
+        prompt_tokens_real: int | None = None,
+        cache_tokens: int | None = None,
+        decode_tps: float | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._finish_sync,
@@ -190,6 +206,9 @@ class TelemetryDB:
             total_latency_ms,
             fallback_used,
             executed_tier,
+            prompt_tokens_real,
+            cache_tokens,
+            decode_tps,
         )
 
     def _label_prev_sync(self, prev_request_id: str, had_error: bool, repeated_error: bool) -> None:
@@ -244,6 +263,26 @@ class TelemetryDB:
                 """
             ).fetchone()
 
+            llama_row = self._conn.execute(
+                """
+                SELECT
+                    SUM(CASE WHEN decode_tps IS NOT NULL OR cache_tokens IS NOT NULL THEN 1 ELSE 0 END) AS measured_events,
+                    ROUND(
+                        AVG(
+                            CASE
+                                WHEN cache_tokens IS NOT NULL AND prompt_tokens_real IS NOT NULL
+                                     AND (prompt_tokens_real + cache_tokens) > 0
+                                THEN CAST(cache_tokens AS REAL) / (prompt_tokens_real + cache_tokens)
+                                ELSE NULL
+                            END
+                        ),
+                        4
+                    ) AS avg_cache_hit_ratio,
+                    ROUND(AVG(decode_tps), 2) AS avg_decode_tps
+                FROM routing_events
+                """
+            ).fetchone()
+
             buckets = self._conn.execute(
                 """
                 SELECT
@@ -269,7 +308,8 @@ class TelemetryDB:
                 """
                 SELECT request_id, decided_tier, executed_tier, mode, source, complexity,
                        tool_profile, saved_tool_tokens, pruned_tokens, thinking_enabled,
-                       p_architect, router_latency_ms, ttft_ms, outcome_status,
+                       p_architect, router_latency_ms, ttft_ms, prompt_tokens_real,
+                       cache_tokens, decode_tps, outcome_status,
                        next_turn_repeated_error, reason
                 FROM routing_events
                 ORDER BY ts DESC LIMIT 15
@@ -288,6 +328,11 @@ class TelemetryDB:
                 "total_vram_switches": int(savings_row["total_vram_switches"] or 0),
                 "retrain_recommended": labeled_n >= retrain_min_samples,
                 "retrain_min_samples": retrain_min_samples,
+            },
+            "llama_timings": {
+                "measured_events": int((llama_row["measured_events"] if llama_row else 0) or 0),
+                "avg_cache_hit_ratio": llama_row["avg_cache_hit_ratio"] if llama_row else None,
+                "avg_decode_tps": llama_row["avg_decode_tps"] if llama_row else None,
             },
             "summary_by_tier": [dict(r) for r in rows],
             "p_architect_buckets": [dict(r) for r in buckets],
