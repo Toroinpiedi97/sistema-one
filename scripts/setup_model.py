@@ -245,7 +245,7 @@ def download_and_verify(
     return target_file
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Scarica e verifica modelli GGUF da preset Sistema One")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
     parser.add_argument("--variant", type=str, default=None, help="Variante nel preset (es. iq4_xs, q4_k_m, base_iq4_xs)")
@@ -260,7 +260,11 @@ def main() -> None:
     parser.add_argument("--verify-only", action="store_true", help="Non scarica: verifica solo il file già presente")
     parser.add_argument("--skip-sha256", action="store_true", help="Salta verifica SHA256 (sconsigliato)")
     parser.add_argument("--vision", action="store_true", help="Non escludere file mmproj")
-    args = parser.parse_args()
+    return parser
+
+
+def main() -> None:
+    args = build_parser().parse_args()
 
     try:
         if args.list:

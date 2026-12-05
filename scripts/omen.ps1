@@ -19,9 +19,13 @@ $Sub = if ($args.Length -gt 0) { $args[0] } else { "" }
 $Rest = if ($args.Length -gt 1) { $args[1..($args.Length - 1)] } else { @() }
 
 switch ($Sub) {
+    ""      { $Script = Join-Path $RepoRoot "scripts\control.py";     $PassArgs = @() }
+    "menu"  { $Script = Join-Path $RepoRoot "scripts\control.py";     $PassArgs = $Rest }
+    "ui"    { $Script = Join-Path $RepoRoot "scripts\control.py";     $PassArgs = @("--mode", "web") + $Rest }
+    "web"   { $Script = Join-Path $RepoRoot "scripts\control.py";     $PassArgs = @("--mode", "web") + $Rest }
     "setup" { $Script = Join-Path $RepoRoot "scripts\setup_model.py"; $PassArgs = $Rest }
     "focus" { $Script = Join-Path $RepoRoot "scripts\ai_focus.py";   $PassArgs = $Rest }
-    default { $Script = Join-Path $RepoRoot "scripts\engine.py";     $PassArgs = $args }
+    default { $Script = Join-Path $RepoRoot "scripts\engine.py";      $PassArgs = $args }
 }
 
 if ($PyCmd.Length -gt 1) {

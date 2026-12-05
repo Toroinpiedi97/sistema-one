@@ -40,6 +40,8 @@ jobs:
         run: |
           bash -n scripts/omen.sh
           ./scripts/omen.sh setup --list
+          ./scripts/omen.sh menu --help
+          ./scripts/omen.sh ui --help
           ./scripts/omen.sh doctor --help
           ./scripts/omen.sh soak --help
           ./scripts/omen.sh audit --help
@@ -60,6 +62,8 @@ jobs:
             exit 1
           }
           .\scripts\omen.ps1 setup --list
+          .\scripts\omen.ps1 menu --help
+          .\scripts\omen.ps1 ui --help
           .\scripts\omen.ps1 doctor --help
           .\scripts\omen.ps1 soak --help
           .\scripts\omen.ps1 audit --help

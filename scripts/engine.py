@@ -1438,17 +1438,23 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return int(report["exit_code"])
 
 
-def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher llama.cpp + Router")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
     parser.add_argument("--variant", type=str, default=None)
     parser.add_argument("--llama-bin", type=str, default=None)
     parser.add_argument("--models-dir", type=Path, default=None)
 
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--preset", type=Path, default=argparse.SUPPRESS)
+    common.add_argument("--variant", type=str, default=argparse.SUPPRESS)
+    common.add_argument("--llama-bin", type=str, default=argparse.SUPPRESS)
+    common.add_argument("--models-dir", type=Path, default=argparse.SUPPRESS)
+
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     for name, help_text in (("run", "Avvia in foreground (supervisore)"), ("up", "Avvia in background e attende /health")):
-        p = sub.add_parser(name, help=help_text)
+        p = sub.add_parser(name, parents=[common], help=help_text)
         p.add_argument("--focus", action="store_true", help="Attiva AI Focus Mode (ripristinato automaticamente su down)")
         p.add_argument(
             "--focus-mode",
@@ -1474,28 +1480,28 @@ def main() -> None:
             help="Blocca l'avvio se uno qualsiasi dei check RAM/VRAM/build emette avvisi",
         )
 
-    sub.add_parser("down", help="Spegne ordinatamente motore, llama-server e ripristina AI Focus + GPU")
+    sub.add_parser("down", parents=[common], help="Spegne ordinatamente motore, llama-server e ripristina AI Focus + GPU")
 
-    p_st = sub.add_parser("status", help="Stato processi, GPU, VRAM/RAM o comando manuale")
+    p_st = sub.add_parser("status", parents=[common], help="Stato processi, GPU, VRAM/RAM o comando manuale")
     p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale llama-server")
 
-    p_b = sub.add_parser("bench", help="Benchmark ripetibile (200 / 4k / 16k tok) con TTFT, tok/s e cache_n")
+    p_b = sub.add_parser("bench", parents=[common], help="Benchmark ripetibile (200 / 4k / 16k tok) con TTFT, tok/s e cache_n")
     p_b.add_argument("--url", type=str, default="http://127.0.0.1:8081")
     p_b.add_argument("--model", type=str, default="qwen4-35b-a3b")
     p_b.add_argument("--runs", type=int, default=3)
     p_b.add_argument("--no-gate", action="store_true", help="Restituisce exit code 0 anche se un gate Q4 fallisce")
 
-    p_t = sub.add_parser("tune", help="Confronta profili thread/MoE/MTP1 in locale e stampa la configurazione migliore")
+    p_t = sub.add_parser("tune", parents=[common], help="Confronta profili thread/MoE/MTP1 in locale e stampa la configurazione migliore")
     p_t.add_argument("--runs", type=int, default=2)
     p_t.add_argument("--startup-timeout", type=float, default=180.0)
     p_t.add_argument("--min-ram-gib", type=float, default=3.2)
     p_t.add_argument("--min-vram-gib", type=float, default=1.0)
 
-    p_doc = sub.add_parser("doctor", help="Controllo pre-avvio (build, GGUF, porte, .runtime, RAM, GPU, batteria)")
+    p_doc = sub.add_parser("doctor", parents=[common], help="Controllo pre-avvio (build, GGUF, porte, .runtime, RAM, GPU, batteria)")
     p_doc.add_argument("--verify-sha256", action="store_true", help="Verifica anche SHA256 del file GGUF")
     p_doc.add_argument("--strict", action="store_true", help="Fallisce (exit 1) anche in presenza di WARN")
 
-    p_sk = sub.add_parser("soak", help="Soak test live: #33743 thinking, tool/diff, sidecar, cancel e N turni")
+    p_sk = sub.add_parser("soak", parents=[common], help="Soak test live: #33743 thinking, tool/diff, sidecar, cancel e N turni")
     p_sk.add_argument("--url", type=str, default="http://127.0.0.1:4000")
     p_sk.add_argument("--model", type=str, default="sysrouter/auto")
     p_sk.add_argument("--turns", type=int, default=60)
@@ -1503,11 +1509,14 @@ def main() -> None:
     p_sk.add_argument("--min-ram-gib", type=float, default=3.2)
     p_sk.add_argument("--min-vram-gib", type=float, default=1.0)
 
-    p_au = sub.add_parser("audit", help="Audit post-sessione: 0 residui .runtime, 0 segreti in SQLite e KPI")
+    p_au = sub.add_parser("audit", parents=[common], help="Audit post-sessione: 0 residui .runtime, 0 segreti in SQLite e KPI")
     p_au.add_argument("--db", type=Path, default=None)
     p_au.add_argument("--runtime-dir", type=Path, default=None)
+    return parser
 
-    args = parser.parse_args()
+
+def main() -> None:
+    args = build_parser().parse_args()
     try:
         if args.cmd == "run":
             sys.exit(cmd_run(args))

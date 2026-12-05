@@ -19,6 +19,17 @@ fi
 
 sub="${1:-}"
 case "${sub}" in
+  "")
+    exec "${PY}" "${REPO_ROOT}/scripts/control.py"
+    ;;
+  menu)
+    shift
+    exec "${PY}" "${REPO_ROOT}/scripts/control.py" "$@"
+    ;;
+  ui|web)
+    shift
+    exec "${PY}" "${REPO_ROOT}/scripts/control.py" --mode web "$@"
+    ;;
   setup)
     shift
     exec "${PY}" "${REPO_ROOT}/scripts/setup_model.py" "$@"
