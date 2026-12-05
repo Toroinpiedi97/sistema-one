@@ -418,10 +418,11 @@ def test_unified_shadow_mode_e2e_preserves_baseline_budget_and_logs_laya(
     test_db = TelemetryDB(str(db_file))
     test_sessions = SessionStore(cfg.session)
 
+    monkeypatch.setattr(main_mod.cfg_manager, "_config", cfg)
+    monkeypatch.setattr(main_mod, "telemetry", test_db)
+    monkeypatch.setattr(main_mod, "sessions", test_sessions)
+
     with TestClient(main_mod.app) as client:
-        monkeypatch.setattr(main_mod.cfg_manager, "_config", cfg)
-        monkeypatch.setattr(main_mod, "telemetry", test_db)
-        monkeypatch.setattr(main_mod, "sessions", test_sessions)
         mock_http = httpx.AsyncClient(transport=httpx.MockTransport(transport_handler))
         monkeypatch.setattr(main_mod.system1, "_client", mock_http)
         monkeypatch.setattr(main_mod.proxy, "_client", mock_http)
