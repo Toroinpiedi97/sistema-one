@@ -39,6 +39,16 @@ def test_all_model_presets_respect_safety_guardrails() -> None:
         for vname, vcfg in variants.items():
             assert vcfg.get("repo_id"), f"{preset_file.name}:{vname} manca repo_id"
             assert str(vcfg.get("filename", "")).endswith(".gguf"), f"{preset_file.name}:{vname} deve puntare a .gguf"
+            if vcfg.get("files"):
+                raw_files = vcfg["files"]
+                assert isinstance(raw_files, list) and len(raw_files) >= 1
+                first = raw_files[0]["filename"] if isinstance(raw_files[0], dict) else raw_files[0]
+                assert str(first) == str(vcfg["filename"]), (
+                    f"{preset_file.name}:{vname} primo shard '{first}' diverso da filename"
+                )
+                for entry in raw_files:
+                    fname = entry["filename"] if isinstance(entry, dict) else entry
+                    assert str(fname).endswith(".gguf"), f"{preset_file.name}:{vname} shard non .gguf: {fname}"
             assert float(vcfg.get("expected_size_gb", 0)) > 0, f"{preset_file.name}:{vname} expected_size_gb > 0"
             _assert_no_unsafe_mtp(vcfg.get("extra_args", []), f"{preset_file.name}:variants.{vname}")
 

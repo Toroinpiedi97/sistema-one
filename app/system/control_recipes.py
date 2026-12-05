@@ -14,6 +14,7 @@ from app.config import ConfigManager
 from app.security import resolve_admin_token
 from app.system.diagnostics import _RUNTIME_ARTIFACTS, _is_pid_alive, _is_port_free, _load_preset
 from app.system.model_fit import estimate_model_fit
+from app.system.model_shards import resolve_variant_files, variant_files_status
 from app.system.optimizer import ResourceOptimizer
 from app.system.win_runtime import get_windows_commit_status
 
@@ -71,16 +72,26 @@ def detect_installed_variants(
     for name, info in variants_map.items():
         if not isinstance(info, dict):
             continue
-        filename = str(info.get("filename") or "")
-        path = models_dir / filename if filename else None
-        exists = bool(path and path.exists() and path.is_file() and path.stat().st_size > 0)
-        size_gb = round(path.stat().st_size / (1024**3), 2) if exists and path is not None else 0.0
+        try:
+            shard_entries = resolve_variant_files(info)
+            exists, _present_paths, missing_shards, total_bytes = variant_files_status(models_dir, info)
+            filename = str(shard_entries[0]["filename"])
+            shard_count = len(shard_entries)
+        except Exception:
+            filename = str(info.get("filename") or "")
+            exists = False
+            missing_shards = [filename] if filename else []
+            total_bytes = 0
+            shard_count = 1
+        size_gb = round(total_bytes / (1024**3), 2) if total_bytes > 0 else 0.0
         if exists:
             installed_variants.append(str(name))
         variants_list.append(
             {
                 "name": str(name),
                 "filename": filename,
+                "shard_count": shard_count,
+                "missing_shards": missing_shards,
                 "expected_size_gb": float(info.get("expected_size_gb", 0.0) or 0.0),
                 "installed": exists,
                 "actual_size_gb": size_gb,
@@ -128,6 +139,30 @@ def _fetch_live_telemetry(router_base_url: str, rt_dir: Path) -> dict[str, Any] 
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def set_router_thinking_mode(
+    router_base_url: str,
+    rt_dir: Path,
+    mode: str,
+) -> dict[str, Any]:
+    """Imposta a caldo la modalità thinking (auto | on | off) sul router usando il token admin locale."""
+    clean_mode = str(mode or "").strip().lower()
+    if clean_mode not in {"auto", "on", "off"}:
+        raise ValueError(f"Modalità thinking non valida: '{mode}' (usa auto | on | off)")
+    token = resolve_admin_token(token_file=rt_dir / "admin.token")
+    if not token:
+        raise RuntimeError("Token admin non trovato (.runtime/admin.token). Verifica che il motore sia avviato.")
+    resp = httpx.post(
+        f"{router_base_url.rstrip('/')}/v1/admin/thinking",
+        json={"mode": clean_mode},
+        headers={"Authorization": f"Bearer {token}"},
+        timeout=2.0,
+    )
+    if resp.status_code != 200:
+        raise RuntimeError(f"Errore router HTTP {resp.status_code}: {resp.text[:200]}")
+    data = resp.json()
+    return data if isinstance(data, dict) else {"mode": clean_mode}
 
 
 def get_system_state(

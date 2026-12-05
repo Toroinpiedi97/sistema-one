@@ -113,6 +113,13 @@ tune_grid:
 
 # Ordine raccomandato su 32 GiB RAM (1 quant alla volta):
 # 1) iq4_xs -> 2) q4_k_m -> 3) q5_k_m solo se RAM residua >= 3.2 GiB
+# Supporto multi-shard opzionale (es. pacchetti Unsloth 2-shard):
+#   filename: "<nome>-00001-of-00002.gguf"   # passato a llama-server -m
+#   files:
+#     - filename: "<nome>-00001-of-00002.gguf"
+#       sha256: null
+#     - filename: "<nome>-00002-of-00002.gguf"
+#       sha256: null
 variants:
   iq4_xs:
     repo_id: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"

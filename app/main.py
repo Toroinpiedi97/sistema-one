@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -12,9 +13,16 @@ from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
 from pydantic import BaseModel
 
 from app.backends.proxy import InferenceProxy, UpstreamStatusError
-from app.config import ConfigManager, OptimizerAction, RoutingMode, System1Engine
+from app.config import (
+    ConfigManager,
+    OptimizerAction,
+    RouterConfig,
+    RoutingMode,
+    System1Engine,
+    ThinkingOverrideMode,
+)
 from app.router.consult import ArchitectConsultant
-from app.router.heuristics import evaluate_tier0
+from app.router.heuristics import apply_thinking_override, evaluate_tier0
 from app.router.inspector import is_sidecar_request
 from app.router.pruner import MonotonicContextPruner
 from app.router.system1 import System1Classifier
@@ -41,12 +49,32 @@ logging.basicConfig(
 )
 logger = logging.getLogger("sysrouter")
 
+
+def _resolve_context_limit(cfg: RouterConfig) -> int:
+    raw_env = os.getenv("LLAMA_CTX_SIZE", "").strip()
+    if raw_env:
+        try:
+            val = int(raw_env)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    worker = cfg.tiers.get(TierName.WORKER_FAST)
+    if worker is not None and worker.num_ctx:
+        return int(worker.num_ctx)
+    return 32768
+
+
 cfg_manager = ConfigManager()
 sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
 tool_trimmer = CacheSafeToolTrimmer()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
-live_ring = LiveTelemetryRing(maxlen=32)
+live_ring = LiveTelemetryRing(
+    maxlen=32,
+    context_limit=_resolve_context_limit(cfg_manager.current),
+    thinking_override=cfg_manager.current.output_budget.thinking_override.value,
+)
 optimizer = ResourceOptimizer(state_path=cfg_manager.current.optimizer.state_file)
 
 
@@ -54,6 +82,10 @@ class OptimizeRequest(BaseModel):
     dry_run: bool = True
     mode: OptimizerAction | None = None
     boost_llms: bool | None = None
+
+
+class ThinkingModeRequest(BaseModel):
+    mode: ThinkingOverrideMode
 
 
 http_client: httpx.AsyncClient
@@ -141,6 +173,7 @@ async def health() -> dict[str, Any]:
         "system1_enabled": cfg.system1.enabled,
         "tool_trimming_enabled": cfg.tool_trimming.enabled,
         "output_budget_enabled": cfg.output_budget.enabled,
+        "thinking_override": live_ring.get_thinking_override(),
         "sessions": sessions.snapshot_stats(),
         **res_status,
     }
@@ -166,6 +199,7 @@ async def chat_completions(
     cfg = cfg_manager.current
     request_id = uuid.uuid4().hex[:16]
     prompt_tokens = estimate_conversation_tokens(req.messages) + estimate_tools_tokens(req.tools)
+    current_thinking_override = live_ring.get_thinking_override()
 
     # Richieste sidecar bypassano session store e labeling retroattivo
     sidecar = is_sidecar_request(req)
@@ -173,7 +207,12 @@ async def chat_completions(
     if sidecar:
         session_key = "sidecar"
         obs_had_error = False
-        decision = evaluate_tier0(req, cfg, sessions.observe_turn([], "sidecar"))
+        decision = evaluate_tier0(
+            req,
+            cfg,
+            sessions.observe_turn([], "sidecar"),
+            thinking_override=current_thinking_override,
+        )
         assert decision is not None
     else:
         obs = sessions.observe_turn(req.messages, explicit_session_id=x_session_id)
@@ -188,9 +227,10 @@ async def chat_completions(
                 repeated_error=obs.repeated_prev_error,
             )
 
-        decision = evaluate_tier0(req, cfg, obs)
+        decision = evaluate_tier0(req, cfg, obs, thinking_override=current_thinking_override)
         if decision is None:
             decision = await system1.classify(req, cfg, obs=obs)
+            decision = apply_thinking_override(decision, current_thinking_override)
 
         # Risoluzione cache-safe del profilo tool (evita flip-flop mid-session che rompono la KV cache)
         decision.tool_profile = tool_trimmer.resolve_effective_profile(
@@ -291,6 +331,8 @@ async def reload_config() -> dict[str, Any]:
     old_cfg, new_cfg = cfg_manager.reload()
     sessions.update_config(new_cfg.session)
     system1.reset_cached_model()
+    live_ring.set_context_limit(_resolve_context_limit(new_cfg))
+    live_ring.set_thinking_override(new_cfg.output_budget.thinking_override.value)
 
     # Bug 9 fix: scarica il vecchio modello Ollama di System 1 se era Ollama ed è cambiato/disabilitato
     if (
@@ -316,6 +358,7 @@ async def reload_config() -> dict[str, Any]:
         "shadow_mode": new_cfg.shadow_mode,
         "system1_engine": new_cfg.system1.engine.value,
         "system1_checkpoint": new_cfg.system1.laya_checkpoint_path,
+        "thinking_override": live_ring.get_thinking_override(),
         "worker": new_cfg.tiers[TierName.WORKER_FAST].effective_model,
     }
 
@@ -354,4 +397,25 @@ async def get_live_telemetry(limit: int = Query(default=12, ge=1, le=32)) -> dic
     return live_ring.snapshot(limit=limit)
 
 
+@admin_router.get("/thinking")
+async def get_thinking_mode() -> dict[str, Any]:
+    """Restituisce la modalità di thinking attiva (auto | on | off)."""
+    return {
+        "mode": live_ring.get_thinking_override(),
+        "output_budget_enabled": cfg_manager.current.output_budget.enabled,
+    }
+
+
+@admin_router.post("/thinking")
+async def set_thinking_mode(body: ThinkingModeRequest) -> dict[str, Any]:
+    """Cambia a caldo la modalità di thinking (auto | on | off) senza riavviare llama-server."""
+    live_ring.set_thinking_override(body.mode.value)
+    logger.info("Thinking mode impostato a '%s' via admin API", body.mode.value)
+    return {
+        "mode": live_ring.get_thinking_override(),
+        "output_budget_enabled": cfg_manager.current.output_budget.enabled,
+    }
+
+
 app.include_router(admin_router)
+

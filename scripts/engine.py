@@ -25,7 +25,9 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
+from collections.abc import Callable
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
@@ -39,8 +41,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from app.config import ConfigManager, OptimizerAction
-from app.security import write_secret_file
+from app.security import resolve_admin_token, write_secret_file
 from app.system.diagnostics import (
+    find_unsafe_mtp_depth,
     print_audit_report,
     print_doctor_report,
     print_soak_report,
@@ -202,12 +205,127 @@ def _check_llama_build(binary: str, min_build: int) -> tuple[bool, int | None, s
         return True, None, f"non rilevabile ({exc})"
 
 
+def _enforce_mtp_guardrail(cmd_args: list[str]) -> None:
+    """Impedisce a runtime l'avvio di llama-server con --spec-draft-n-max >= 2 (guardrail #33673)."""
+    unsafe = find_unsafe_mtp_depth(cmd_args)
+    if unsafe is not None:
+        raise ValueError(
+            f"Guardrail #33673 violato: --spec-draft-n-max={unsafe} (> 1 non consentito su Qwen4 GDN/MTP)."
+        )
+
+
+def _extract_ctx_size(cmd_args: list[str], default: int = 32768) -> int:
+    for idx, tok in enumerate(cmd_args):
+        if tok in ("-c", "--ctx-size") and idx + 1 < len(cmd_args):
+            try:
+                val = int(cmd_args[idx + 1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+        elif tok.startswith("--ctx-size="):
+            try:
+                val = int(tok.split("=", 1)[1])
+                if val > 0:
+                    return val
+            except ValueError:
+                pass
+    return default
+
+
+def should_run_warmup(
+    preset: dict[str, Any],
+    *,
+    enabled: bool = True,
+    ram_free_gib: float | None = None,
+    on_battery: bool | None = None,
+) -> tuple[bool, str]:
+    """Decide se eseguire il micro-warmup da 1 token (0 MB disco, skip a batteria o RAM bassa)."""
+    if not enabled:
+        return False, "disabilitato (--no-warmup)"
+
+    if on_battery is None:
+        try:
+            batt = psutil.sensors_battery()
+            on_battery = bool(batt is not None and batt.power_plugged is False)
+        except Exception:
+            on_battery = False
+    if on_battery:
+        return False, "portatile a batteria"
+
+    preflight = preset.get("preflight", {})
+    min_ram_preflight = float(preflight.get("min_free_ram_gib", 16.0) or 16.0)
+    warmup_ram_threshold = max(18.0, min_ram_preflight + 2.0)
+    if ram_free_gib is None:
+        ram_free_gib = psutil.virtual_memory().available / (1024 ** 3)
+    if ram_free_gib < warmup_ram_threshold:
+        return False, f"RAM libera {ram_free_gib:.1f} GiB < {warmup_ram_threshold:.1f} GiB"
+
+    return True, f"AC + RAM {ram_free_gib:.1f} GiB"
+
+
+def start_background_warmup(
+    llama_url: str,
+    llama_api_key: str,
+    stop_event: threading.Event,
+    *,
+    is_busy_fn: Callable[[], bool] | None = None,
+    timeout_s: float = 15.0,
+    http_post: Callable[..., Any] | None = None,
+    log_fn: Callable[[str], None] = print,
+) -> threading.Thread:
+    """Lancia in background un micro-ping da 1 token (0 MB disco) per scaldare kernel CUDA e mmap."""
+
+    def _worker() -> None:
+        if stop_event.is_set():
+            return
+        if is_busy_fn is not None:
+            try:
+                if is_busy_fn():
+                    log_fn("[Warmup] Saltato: richiesta IDE già attiva.")
+                    return
+            except Exception:
+                pass
+        t0 = time.perf_counter()
+        post_fn = http_post or httpx.post
+        try:
+            resp = post_fn(
+                f"{llama_url.rstrip('/')}/v1/chat/completions",
+                json={
+                    "model": "warmup",
+                    "messages": [{"role": "user", "content": "ping"}],
+                    "max_tokens": 1,
+                    "temperature": 0.0,
+                    "cache_prompt": True,
+                    "chat_template_kwargs": {"enable_thinking": False},
+                },
+                headers={"Authorization": f"Bearer {llama_api_key}"},
+                timeout=timeout_s,
+            )
+            if stop_event.is_set():
+                return
+            dt = time.perf_counter() - t0
+            status_code = getattr(resp, "status_code", 200)
+            if status_code == 200:
+                log_fn(f"[Warmup] Completato in {dt:.1f}s (kernel CUDA pronti, 0 MB disco).")
+            else:
+                log_fn(f"[Warmup] Ignorato (HTTP {status_code}).")
+        except Exception as exc:
+            if not stop_event.is_set():
+                log_fn(f"[Warmup] Saltato ({type(exc).__name__}).")
+
+    thread = threading.Thread(target=_worker, name="sysrouter-warmup", daemon=True)
+    thread.start()
+    return thread
+
+
 def build_llama_command(
     preset: dict[str, Any],
     variant_name: str | None = None,
     *,
     llama_bin: str | None = None,
     models_dir_override: Path | None = None,
+    slot_save_dir: Path | None = None,
 ) -> tuple[list[str], Path, str]:
     chosen, var = resolve_variant(preset, variant_name)
     models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
@@ -228,6 +346,11 @@ def build_llama_command(
         *[str(a) for a in preset.get("base_args", [])],
         *[str(a) for a in var.get("extra_args", [])],
     ]
+    if slot_save_dir is not None:
+        slot_path = Path(slot_save_dir)
+        slot_path.mkdir(parents=True, exist_ok=True)
+        cmd.extend(["--slot-save-path", str(slot_path)])
+    _enforce_mtp_guardrail(cmd)
     return cmd, model_path, chosen
 
 
@@ -502,12 +625,15 @@ def _rank_tune_results(
 
 def cmd_run(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
+    slot_save_dir = getattr(args, "slot_save_dir", None)
     llama_cmd, model_path, chosen_variant = build_llama_command(
         preset,
         args.variant,
         llama_bin=args.llama_bin,
         models_dir_override=args.models_dir,
+        slot_save_dir=slot_save_dir,
     )
+    ctx_size = _extract_ctx_size(llama_cmd, default=32768)
     raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
     router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
     router_cfg = ConfigManager(router_cfg_path).current
@@ -534,10 +660,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     llama_log_f = None
     router_log_f = None
     stopping = False
+    warmup_stop_event = threading.Event()
 
     def _handle_stop(signum: int, _frame: Any) -> None:
         nonlocal stopping
         stopping = True
+        warmup_stop_event.set()
 
     signal.signal(signal.SIGINT, _handle_stop)
     if hasattr(signal, "SIGTERM"):
@@ -618,6 +746,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             router_env["SYSROUTER_CONFIG"] = str(router_cfg_path)
             router_env["LLAMA_SERVER_URL"] = f"{llama_url}/v1"
             router_env["LLAMA_API_KEY"] = llama_api_key
+            router_env["LLAMA_CTX_SIZE"] = str(ctx_size)
             router_env["SYSROUTER_ADMIN_TOKEN_FILE"] = str(ADMIN_TOKEN_FILE)
             router_cmd = [
                 sys.executable,
@@ -670,6 +799,36 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         endpoint = router_url or llama_url
         print(f"[Engine] OPERATIVO -> {endpoint}/v1  (Ctrl+C o `engine.py down` per spegnere)")
+
+        # Micro-warmup asincrono da 1 token (0 MB su disco, skip automatico a batteria/RAM bassa)
+        warmup_enabled = not bool(getattr(args, "no_warmup", False))
+        do_warmup, warmup_reason = should_run_warmup(preset, enabled=warmup_enabled)
+        if do_warmup:
+            def _is_engine_busy() -> bool:
+                if router_url:
+                    tok = resolve_admin_token(token_file=ADMIN_TOKEN_FILE)
+                    if tok:
+                        try:
+                            r = httpx.get(
+                                f"{router_url}/v1/admin/live-telemetry",
+                                params={"limit": 1},
+                                headers={"Authorization": f"Bearer {tok}"},
+                                timeout=0.5,
+                            )
+                            if r.status_code == 200:
+                                return int(r.json().get("active_requests", 0)) > 0
+                        except Exception:
+                            return False
+                return False
+
+            start_background_warmup(
+                llama_url,
+                llama_api_key,
+                warmup_stop_event,
+                is_busy_fn=_is_engine_busy,
+            )
+        else:
+            print(f"[Warmup] Saltato: {warmup_reason}.")
 
         max_restarts = max(0, int(getattr(args, "max_restarts", 2)))
         idle_timeout_min = float(getattr(args, "idle_timeout", 0.0) or 0.0)
@@ -782,6 +941,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         return 0
     finally:
+        warmup_stop_event.set()
         print("[Engine] Spegnimento ordinato...")
         watched_vram_pids = {llama_proc.pid} if llama_proc is not None else set()
         _stop_subprocess(router_proc)
@@ -861,6 +1021,10 @@ def cmd_up(args: argparse.Namespace) -> int:
         run_cmd.append("--strict-preflight")
     if getattr(args, "stop_on_battery", False):
         run_cmd.append("--stop-on-battery")
+    if getattr(args, "no_warmup", False):
+        run_cmd.append("--no-warmup")
+    if getattr(args, "slot_save_dir", None):
+        run_cmd.extend(["--slot-save-dir", str(args.slot_save_dir)])
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     sup_log = _open_rotated_log(LOGS_DIR / "supervisor.log")
@@ -1422,6 +1586,43 @@ def cmd_audit(args: argparse.Namespace) -> int:
     return int(report["exit_code"])
 
 
+def cmd_thinking(args: argparse.Namespace) -> int:
+    preset = load_preset(args.preset)
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
+    router_cfg = ConfigManager(router_cfg_path).current
+    router_url = (args.url or f"http://{router_cfg.host}:{router_cfg.port}").rstrip("/")
+    token = resolve_admin_token(token_file=ADMIN_TOKEN_FILE)
+    if not token:
+        print(
+            "ERRORE: token admin non trovato (.runtime/admin.token). Avvia prima il motore con `omen up`.",
+            file=sys.stderr,
+        )
+        return 1
+    headers = {"Authorization": f"Bearer {token}"}
+    if args.mode is None:
+        resp = httpx.get(f"{router_url}/v1/admin/thinking", headers=headers, timeout=2.0)
+        if resp.status_code != 200:
+            print(f"ERRORE router HTTP {resp.status_code}: {resp.text[:200]}", file=sys.stderr)
+            return 1
+        data = resp.json()
+        print(f"Thinking mode attivo: {data.get('mode', 'auto').upper()}")
+        return 0
+
+    resp = httpx.post(
+        f"{router_url}/v1/admin/thinking",
+        json={"mode": args.mode},
+        headers=headers,
+        timeout=2.0,
+    )
+    if resp.status_code != 200:
+        print(f"ERRORE router HTTP {resp.status_code}: {resp.text[:200]}", file=sys.stderr)
+        return 1
+    data = resp.json()
+    print(f"Thinking mode aggiornato a caldo -> {data.get('mode', args.mode).upper()} (senza riavvio)")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher llama.cpp + Router")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
@@ -1463,11 +1664,30 @@ def build_parser() -> argparse.ArgumentParser:
             action="store_true",
             help="Blocca l'avvio se uno qualsiasi dei check RAM/VRAM/build emette avvisi",
         )
+        p.add_argument(
+            "--no-warmup",
+            action="store_true",
+            help="Disabilita il micro-warmup da 1 token al boot (comunque saltato a batteria o con RAM < 18 GiB)",
+        )
+        p.add_argument(
+            "--slot-save-dir",
+            type=Path,
+            default=None,
+            help="Avanzato (opt-in): cartella per --slot-save-path su SSD (spento di default per risparmiare disco)",
+        )
 
     sub.add_parser("down", parents=[common], help="Spegne ordinatamente motore, llama-server e ripristina AI Focus + GPU")
 
     p_st = sub.add_parser("status", parents=[common], help="Stato processi, GPU, VRAM/RAM o comando manuale")
     p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale llama-server")
+
+    p_th = sub.add_parser(
+        "thinking",
+        parents=[common],
+        help="Mostra o cambia a caldo la modalità thinking (auto | on | off) senza riavviare",
+    )
+    p_th.add_argument("mode", nargs="?", choices=["auto", "on", "off"], default=None)
+    p_th.add_argument("--url", type=str, default=None, help="URL base router (default da config)")
 
     p_b = sub.add_parser("bench", parents=[common], help="Benchmark ripetibile (200 / 4k / 16k tok) con TTFT, tok/s e cache_n")
     p_b.add_argument("--url", type=str, default="http://127.0.0.1:4000")
@@ -1510,6 +1730,8 @@ def main() -> None:
             sys.exit(cmd_down(args))
         elif args.cmd == "status":
             sys.exit(cmd_status(args))
+        elif args.cmd == "thinking":
+            sys.exit(cmd_thinking(args))
         elif args.cmd == "bench":
             sys.exit(cmd_bench(args))
         elif args.cmd == "tune":

@@ -127,17 +127,25 @@ class ToolTrimmingConfig(BaseModel):
     )
 
 
+class ThinkingOverrideMode(StrEnum):
+    AUTO = "auto"
+    ON = "on"
+    OFF = "off"
+
+
 class OutputBudgetConfig(BaseModel):
     """Profilo adattivo a 3 livelli (+ worker_think) per max_tokens e thinking budget."""
     enabled: bool = True
-    trivial_max_tokens: int = 768
-    standard_max_tokens: int = 2048
-    worker_think_max_tokens: int = 3072
-    deep_max_tokens: int = 6144
+    trivial_max_tokens: int | None = 768
+    standard_max_tokens: int | None = 2048
+    worker_think_max_tokens: int | None = 3072
+    deep_max_tokens: int | None = 6144
     trivial_thinking: bool = False
     standard_thinking: bool = False
     worker_think_thinking: bool = True
     deep_thinking: bool = True
+    thinking_override: ThinkingOverrideMode = ThinkingOverrideMode.AUTO
+    strip_stray_think_when_disabled: bool = True
 
 
 class ResidencyConfig(BaseModel):

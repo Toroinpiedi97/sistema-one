@@ -20,6 +20,11 @@ import httpx
 import yaml
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from app.system.model_shards import resolve_variant_files, variant_files_status
+
 DEFAULT_PRESET = _REPO_ROOT / "profiles/models/qwen4_35b_a3b.yaml"
 
 
@@ -100,17 +105,19 @@ def list_variants(
     rows: list[dict[str, Any]] = []
     for name, raw_var in preset["variants"].items():
         var = dict(raw_var)
-        target = models_dir / str(var["filename"])
-        present = target.is_file()
-        actual_gb = round(target.stat().st_size / (1000 ** 3), 2) if present else None
+        shard_entries = resolve_variant_files(var)
+        all_present, present_paths, missing_names, total_bytes = variant_files_status(models_dir, var)
+        actual_gb = round(total_bytes / (1000 ** 3), 2) if present_paths else None
         rows.append(
             {
                 "variant": name,
                 "default": name == default_name,
                 "repo_id": str(var["repo_id"]),
-                "filename": str(var["filename"]),
+                "filename": str(shard_entries[0]["filename"]),
+                "shard_count": len(shard_entries),
+                "missing_shards": missing_names,
                 "expected_size_gb": float(var.get("expected_size_gb", 0.0)),
-                "present": present,
+                "present": all_present,
                 "actual_size_gb": actual_gb,
             }
         )
@@ -119,13 +126,19 @@ def list_variants(
 
 def _print_variants_table(models_dir: Path, rows: list[dict[str, Any]]) -> None:
     print(f"=== Varianti preset ({models_dir}) ===")
-    print(f"{'VARIANTE':14s} | {'ATTESO':>8s} | {'STATO':18s} | {'FILE'}")
-    print("-" * 88)
+    print(f"{'VARIANTE':14s} | {'ATTESO':>8s} | {'STATO':20s} | {'FILE'}")
+    print("-" * 90)
     for r in rows:
         name = f"{r['variant']}*" if r["default"] else r["variant"]
         exp_str = f"{r['expected_size_gb']:.1f} GB"
-        stato = f"PRESENTE ({r['actual_size_gb']:.1f} GB)" if r["present"] else "assente"
-        print(f"{name:14s} | {exp_str:>8s} | {stato:18s} | {r['filename']}")
+        if r["present"]:
+            stato = f"PRESENTE ({r['actual_size_gb']:.1f} GB)"
+        elif r.get("missing_shards") and r.get("actual_size_gb") is not None:
+            stato = f"INCOMPLETO ({r['shard_count'] - len(r['missing_shards'])}/{r['shard_count']})"
+        else:
+            stato = "assente"
+        suffix = f" (+{r['shard_count'] - 1} shard)" if r.get("shard_count", 1) > 1 else ""
+        print(f"{name:14s} | {exp_str:>8s} | {stato:20s} | {r['filename']}{suffix}")
 
 
 def find_replaceable_files(
@@ -133,17 +146,18 @@ def find_replaceable_files(
     keep_variant: str,
     models_dir: Path,
 ) -> list[Path]:
-    keep_filename = str(preset["variants"][keep_variant]["filename"])
+    keep_filenames = {str(e["filename"]) for e in resolve_variant_files(preset["variants"][keep_variant])}
     seen: set[str] = set()
     targets: list[Path] = []
     for var in preset["variants"].values():
-        fname = str(var["filename"])
-        if fname == keep_filename or fname in seen:
-            continue
-        seen.add(fname)
-        candidate = models_dir / fname
-        if candidate.is_file():
-            targets.append(candidate)
+        for entry in resolve_variant_files(var):
+            fname = str(entry["filename"])
+            if fname in keep_filenames or fname in seen:
+                continue
+            seen.add(fname)
+            candidate = models_dir / fname
+            if candidate.is_file():
+                targets.append(candidate)
     return targets
 
 
@@ -178,15 +192,18 @@ def download_and_verify(
 
     models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
     models_dir.mkdir(parents=True, exist_ok=True)
-    target_file = models_dir / str(var["filename"])
+    shard_entries = resolve_variant_files(var)
+    target_file = models_dir / str(shard_entries[0]["filename"])
 
+    all_present, _present_paths, missing_names, present_bytes = variant_files_status(models_dir, var)
     expected_size_gb = float(var.get("expected_size_gb", 0.0))
     margin_gb = float(preset.get("preflight", {}).get("min_disk_margin_gb", 5.0))
 
-    if not verify_only and not target_file.exists():
+    if not verify_only and not all_present:
         replaceable = find_replaceable_files(preset, chosen, models_dir) if replace_others else []
         reclaimable_gb = sum(p.stat().st_size / (1000 ** 3) for p in replaceable)
-        net_required_gb = max(0.0, expected_size_gb - reclaimable_gb)
+        already_on_disk_gb = present_bytes / (1000 ** 3)
+        net_required_gb = max(0.0, expected_size_gb - already_on_disk_gb - reclaimable_gb)
         ok_disk, free_gb = check_disk_space(models_dir, net_required_gb, margin_gb)
         if not ok_disk:
             raise RuntimeError(
@@ -204,56 +221,66 @@ def download_and_verify(
                 names = ", ".join(p.name for p in removed)
                 print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
 
-        cmd = [
-            *hf_cli,
-            str(var["repo_id"]),
-            str(var["filename"]),
-            "--revision",
-            str(var.get("revision", "main")),
-            "--local-dir",
-            str(models_dir),
-        ]
-        if not include_vision:
-            cmd.extend(["--exclude", "*mmproj*"])
+        for idx, fname in enumerate(missing_names, start=1):
+            cmd = [
+                *hf_cli,
+                str(var["repo_id"]),
+                fname,
+                "--revision",
+                str(var.get("revision", "main")),
+                "--local-dir",
+                str(models_dir),
+            ]
+            if not include_vision:
+                cmd.extend(["--exclude", "*mmproj*"])
 
-        print(f"[{chosen}] Avvio download: {' '.join(cmd)}")
-        proc = subprocess.run(cmd, check=False)
-        if proc.returncode != 0:
-            raise RuntimeError(f"Download fallito (exit code {proc.returncode})")
-    elif replace_others and not verify_only and target_file.exists():
+            shard_tag = f" ({idx}/{len(missing_names)})" if len(shard_entries) > 1 else ""
+            print(f"[{chosen}]{shard_tag} Avvio download: {' '.join(cmd)}")
+            proc = subprocess.run(cmd, check=False)
+            if proc.returncode != 0:
+                raise RuntimeError(f"Download fallito su {fname} (exit code {proc.returncode})")
+    elif replace_others and not verify_only and all_present:
         removed, freed_gb = replace_other_preset_variants(preset, chosen, models_dir)
         if removed:
             names = ", ".join(p.name for p in removed)
             print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
 
-    if not target_file.exists():
-        raise FileNotFoundError(f"File GGUF non trovato dopo il download: {target_file}")
+    all_after, _present_after, missing_after, _ = variant_files_status(models_dir, var)
+    if not all_after:
+        raise FileNotFoundError(
+            f"File GGUF mancanti dopo il download in {models_dir}: {', '.join(missing_after)}"
+        )
 
     if not skip_sha256:
-        expected_sha = (var.get("sha256") or "").strip().lower() or None
-        if not expected_sha:
-            expected_sha = fetch_hf_expected_sha256(
-                str(var["repo_id"]),
-                str(var.get("revision", "main")),
-                str(var["filename"]),
-            )
-        actual_sha = compute_sha256(target_file)
-        print(f"[{chosen}] SHA256 locale  : {actual_sha}")
-        if expected_sha:
-            print(f"[{chosen}] SHA256 atteso  : {expected_sha}")
-            if actual_sha != expected_sha:
-                raise RuntimeError(
-                    f"SHA256 MISMATCH per {target_file.name}: atteso {expected_sha}, ottenuto {actual_sha}. "
-                    "File potenzialmente corrotto o incompleto."
+        for idx, entry in enumerate(shard_entries, start=1):
+            fname = str(entry["filename"])
+            shard_path = models_dir / fname
+            expected_sha = (entry.get("sha256") or "").strip().lower() or None
+            if not expected_sha:
+                expected_sha = fetch_hf_expected_sha256(
+                    str(var["repo_id"]),
+                    str(var.get("revision", "main")),
+                    fname,
                 )
-            print(f"[{chosen}] Verifica SHA256 OK.")
-        else:
-            print(
-                f"[{chosen}] ATTENZIONE: SHA256 atteso non disponibile (preset senza sha256 e API HF non raggiungibile). "
-                "Copia l'hash locale nel preset per pinnarlo."
-            )
+            actual_sha = compute_sha256(shard_path)
+            tag = f"{chosen}[{idx}/{len(shard_entries)}]" if len(shard_entries) > 1 else chosen
+            print(f"[{tag}] SHA256 locale  : {actual_sha}")
+            if expected_sha:
+                print(f"[{tag}] SHA256 atteso  : {expected_sha}")
+                if actual_sha != expected_sha:
+                    raise RuntimeError(
+                        f"SHA256 MISMATCH per {shard_path.name}: atteso {expected_sha}, ottenuto {actual_sha}. "
+                        "File potenzialmente corrotto o incompleto."
+                    )
+                print(f"[{tag}] Verifica SHA256 OK.")
+            else:
+                print(
+                    f"[{tag}] ATTENZIONE: SHA256 atteso non disponibile (preset senza sha256 e API HF non raggiungibile). "
+                    "Copia l'hash locale nel preset per pinnarlo."
+                )
 
     return target_file
+
 
 
 def build_parser() -> argparse.ArgumentParser:

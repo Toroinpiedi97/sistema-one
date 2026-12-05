@@ -20,6 +20,7 @@ from app.config import ConfigManager
 from app.storage.telemetry import redact_secrets
 from app.system.gpu_controller import detect_vram_hogs, diagnose_gpu_health
 from app.system.model_fit import estimate_model_fit
+from app.system.model_shards import resolve_variant_files, variant_files_status
 from app.system.optimizer import ResourceOptimizer
 from app.system.win_runtime import get_windows_commit_status
 
@@ -78,6 +79,44 @@ def _compute_sha256(file_path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
     return h.hexdigest().lower()
 
 
+def find_unsafe_mtp_depth(args: list[Any]) -> int | None:
+    """Restituisce il valore > 1 di --spec-draft-n-max se presente (violazione guardrail #33673), altrimenti None."""
+    strs = [str(a) for a in args]
+    for idx, tok in enumerate(strs):
+        raw_val: str | None = None
+        if tok.startswith("--spec-draft-n-max="):
+            raw_val = tok.split("=", 1)[1].strip()
+        elif tok == "--spec-draft-n-max" and idx + 1 < len(strs):
+            raw_val = strs[idx + 1].strip()
+        if raw_val is not None:
+            try:
+                depth = int(raw_val)
+            except ValueError:
+                return 999
+            if depth > 1:
+                return depth
+    return None
+
+
+def probe_llama_capabilities(resolved_bin: str) -> dict[str, bool]:
+    """Ispeziona `llama-server --help` per rilevare supporto draft-mtp e --jinja."""
+    try:
+        help_cmd = (
+            ["cmd.exe", "/d", "/c", resolved_bin, "--help"]
+            if os.name == "nt" and resolved_bin.lower().endswith((".cmd", ".bat"))
+            else [resolved_bin, "--help"]
+        )
+        proc = subprocess.run(help_cmd, capture_output=True, text=True, timeout=5.0, check=False)
+        combined = "\n".join(p for p in (proc.stdout, proc.stderr) if p)
+        low = combined.lower()
+        return {
+            "supports_mtp": ("--spec-type" in low and ("draft-mtp" in low or "--spec-draft-n-max" in low)),
+            "supports_jinja": "--jinja" in low,
+        }
+    except Exception:
+        return {"supports_mtp": False, "supports_jinja": False}
+
+
 def run_doctor(
     preset_path: Path,
     variant_name: str | None = None,
@@ -98,14 +137,16 @@ def run_doctor(
     router_cfg = ConfigManager(router_cfg_path).current
 
     models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
-    model_path = models_dir / str(var["filename"])
+    shard_entries = resolve_variant_files(var)
+    model_path = models_dir / str(shard_entries[0]["filename"])
 
     checks: list[dict[str, str]] = []
 
-    # 1. Build llama-server
+    # 1. Build llama-server + MTP readiness (#33673 guardrail <= 1)
     min_build = int(preset.get("min_llama_build", 0) or 0)
     raw_bin = llama_bin or os.getenv("LLAMA_SERVER_BIN") or "llama-server"
     resolved_bin = raw_bin if Path(raw_bin).is_file() else shutil.which(raw_bin)
+    unsafe_depth = find_unsafe_mtp_depth([*(preset.get("base_args") or []), *(var.get("extra_args") or [])])
     if not resolved_bin:
         checks.append(
             {
@@ -151,33 +192,76 @@ def run_doctor(
         except Exception as exc:
             checks.append({"name": "llama_server_build", "status": "WARN", "detail": f"Errore check --version: {exc}"})
 
-    # 2. Modello GGUF + SHA256 opzionale
-    if not model_path.is_file():
-        checks.append({"name": "model_file", "status": "FAIL", "detail": f"GGUF mancante: {model_path}"})
+        if unsafe_depth is not None:
+            checks.append(
+                {
+                    "name": "mtp_readiness",
+                    "status": "FAIL",
+                    "detail": f"Guardrail #33673 violato nel preset: --spec-draft-n-max={unsafe_depth} > 1",
+                }
+            )
+        else:
+            caps = probe_llama_capabilities(resolved_bin)
+            if caps["supports_mtp"]:
+                checks.append(
+                    {
+                        "name": "mtp_readiness",
+                        "status": "PASS",
+                        "detail": "draft-mtp disponibile (guardrail #33673 attivo: max depth <= 1; provabile con 'omen tune')",
+                    }
+                )
+            else:
+                checks.append(
+                    {
+                        "name": "mtp_readiness",
+                        "status": "PASS",
+                        "detail": "draft-mtp non rilevato in --help (default sicuro --spec-type none; guardrail #33673 <= 1)",
+                    }
+                )
+
+    # 2. Modello GGUF (singolo o multi-shard) + SHA256 opzionale
+    all_present, _present_paths, missing_shards, total_bytes = variant_files_status(models_dir, var)
+    if not all_present:
+        if len(shard_entries) > 1:
+            detail = (
+                f"Shard GGUF mancanti ({len(missing_shards)}/{len(shard_entries)}): "
+                + ", ".join(missing_shards)
+            )
+        else:
+            detail = f"GGUF mancante: {model_path}"
+        checks.append({"name": "model_file", "status": "FAIL", "detail": detail})
     elif verify_sha256:
-        actual_sha = _compute_sha256(model_path)
-        expected_sha = (var.get("sha256") or "").strip().lower()
-        if not expected_sha:
+        mismatch_detail: str | None = None
+        unpinned_names: list[str] = []
+        for entry in shard_entries:
+            fname = str(entry["filename"])
+            p = models_dir / fname
+            actual_sha = _compute_sha256(p)
+            expected_sha = (entry.get("sha256") or "").strip().lower()
+            if not expected_sha:
+                unpinned_names.append(f"{fname}({actual_sha[:12]}...)")
+            elif actual_sha != expected_sha:
+                mismatch_detail = (
+                    f"SHA256 mismatch su {fname}: atteso {expected_sha[:12]}, ottenuto {actual_sha[:12]}"
+                )
+                break
+        if mismatch_detail:
+            checks.append({"name": "model_file", "status": "FAIL", "detail": mismatch_detail})
+        elif unpinned_names:
             checks.append(
                 {
                     "name": "model_file",
                     "status": "WARN",
-                    "detail": f"Presente ({chosen}) ma sha256 non pinnato nel preset ({actual_sha[:16]}...)",
-                }
-            )
-        elif actual_sha != expected_sha:
-            checks.append(
-                {
-                    "name": "model_file",
-                    "status": "FAIL",
-                    "detail": f"SHA256 mismatch su {model_path.name}: atteso {expected_sha[:12]}, ottenuto {actual_sha[:12]}",
+                    "detail": f"Presente ({chosen}) ma sha256 non pinnato nel preset: {', '.join(unpinned_names)}",
                 }
             )
         else:
-            checks.append({"name": "model_file", "status": "PASS", "detail": f"{model_path.name} (SHA256 OK)"})
+            shard_note = f" ({len(shard_entries)} shard)" if len(shard_entries) > 1 else ""
+            checks.append({"name": "model_file", "status": "PASS", "detail": f"{model_path.name}{shard_note} (SHA256 OK)"})
     else:
-        size_gb = round(model_path.stat().st_size / (1000 ** 3), 2)
-        checks.append({"name": "model_file", "status": "PASS", "detail": f"{model_path.name} ({size_gb:.2f} GB)"})
+        size_gb = round(total_bytes / (1000 ** 3), 2)
+        shard_note = f", {len(shard_entries)} shard" if len(shard_entries) > 1 else ""
+        checks.append({"name": "model_file", "status": "PASS", "detail": f"{model_path.name} ({size_gb:.2f} GB{shard_note})"})
 
     # 3. Porte TCP libere
     llama_host = str(preset.get("llama_host", "127.0.0.1"))

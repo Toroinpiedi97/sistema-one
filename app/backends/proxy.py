@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
@@ -34,6 +35,178 @@ from app.system.optimizer import GpuSnapshot, ResourceOptimizer
 from app.system.win_runtime import KeepAwake
 
 logger = logging.getLogger("sysrouter.proxy")
+_THINK_BLOCK_RE = re.compile(r"<think>.*?</think>\s*", re.DOTALL | re.IGNORECASE)
+_OPEN_TAG = "<think>"
+_CLOSE_TAG = "</think>"
+
+
+def _strip_think_tags_text(text: str) -> str:
+    """Rimuove eventuali blocchi <think>...</think> spuri quando il thinking è disabilitato."""
+    if not text or "<think" not in text.lower():
+        return text
+    return _THINK_BLOCK_RE.sub("", text)
+
+
+def _strip_think_from_json_body(body: dict[str, Any]) -> dict[str, Any]:
+    choices = body.get("choices")
+    if not isinstance(choices, list):
+        return body
+    for choice in choices:
+        if not isinstance(choice, dict):
+            continue
+        msg = choice.get("message")
+        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
+            msg["content"] = _strip_think_tags_text(msg["content"])
+    return body
+
+
+class _ThinkTextFilter:
+    """State-machine O(1) che rimuove <think>...</think> anche se spezzati tra chunk SSE."""
+
+    def __init__(self) -> None:
+        self._in_think = False
+        self._buf = ""
+        self._trim_leading_ws = False
+
+    def feed(self, text: str) -> str:
+        if not text:
+            return ""
+        data = self._buf + text
+        self._buf = ""
+        out: list[str] = []
+        i = 0
+        n = len(data)
+        while i < n:
+            if not self._in_think:
+                idx = data.lower().find(_OPEN_TAG, i)
+                if idx != -1:
+                    chunk = data[i:idx]
+                    if self._trim_leading_ws:
+                        chunk = chunk.lstrip()
+                        if chunk:
+                            self._trim_leading_ws = False
+                    if chunk:
+                        out.append(chunk)
+                    self._in_think = True
+                    i = idx + len(_OPEN_TAG)
+                    continue
+                # Controlla possibile prefisso parziale di "<think>" in coda
+                tail_start = max(i, n - (len(_OPEN_TAG) - 1))
+                hold_at = -1
+                for pos in range(tail_start, n):
+                    if _OPEN_TAG.startswith(data[pos:].lower()):
+                        hold_at = pos
+                        break
+                emit = data[i:hold_at] if hold_at != -1 else data[i:]
+                if self._trim_leading_ws:
+                    emit = emit.lstrip()
+                    if emit:
+                        self._trim_leading_ws = False
+                if emit:
+                    out.append(emit)
+                if hold_at != -1:
+                    self._buf = data[hold_at:]
+                break
+            else:
+                idx = data.lower().find(_CLOSE_TAG, i)
+                if idx != -1:
+                    self._in_think = False
+                    self._trim_leading_ws = True
+                    i = idx + len(_CLOSE_TAG)
+                    continue
+                tail_start = max(i, n - (len(_CLOSE_TAG) - 1))
+                for pos in range(tail_start, n):
+                    if _CLOSE_TAG.startswith(data[pos:].lower()):
+                        self._buf = data[pos:]
+                        break
+                break
+        return "".join(out)
+
+    def flush(self) -> str:
+        if self._in_think or not self._buf:
+            self._buf = ""
+            return ""
+        rem = self._buf.lstrip() if self._trim_leading_ws else self._buf
+        self._buf = ""
+        self._trim_leading_ws = False
+        return rem
+
+
+class _ThinkSSEFilter:
+    """Filtra blocchi <think>...</think> nei frame SSE preserving timings, tool_calls e [DONE]."""
+
+    def __init__(self) -> None:
+        self._line_buf = ""
+        self._text_filter = _ThinkTextFilter()
+        self._last_template: dict[str, Any] | None = None
+
+    def _process_line(self, line: str) -> str | None:
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            return line
+        payload_str = stripped[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            return line
+        try:
+            obj = json.loads(payload_str)
+        except Exception:
+            return line
+        if not isinstance(obj, dict):
+            return line
+        choices = obj.get("choices")
+        if not isinstance(choices, list) or not choices:
+            return line
+        choice0 = choices[0]
+        if not isinstance(choice0, dict):
+            return line
+        delta = choice0.get("delta")
+        if not isinstance(delta, dict):
+            return line
+        content = delta.get("content")
+        if not isinstance(content, str):
+            return line
+
+        self._last_template = obj
+        cleaned = self._text_filter.feed(content)
+        if cleaned == content:
+            return line
+        if cleaned == "" and not delta.get("tool_calls") and choice0.get("finish_reason") is None and "timings" not in obj:
+            return None
+        delta["content"] = cleaned
+        ending = "\n" if line.endswith("\n") else ""
+        return f"data: {json.dumps(obj, ensure_ascii=False)}{ending}"
+
+    def process_chunk(self, raw_chunk: bytes) -> bytes:
+        text = self._line_buf + raw_chunk.decode("utf-8", errors="replace")
+        lines = text.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            self._line_buf = lines.pop()
+        else:
+            self._line_buf = ""
+
+        out_parts: list[str] = []
+        for line in lines:
+            processed = self._process_line(line)
+            if processed is not None:
+                out_parts.append(processed)
+        return "".join(out_parts).encode("utf-8")
+
+    def finalize(self) -> bytes:
+        out_parts: list[str] = []
+        if self._line_buf:
+            processed = self._process_line(self._line_buf)
+            self._line_buf = ""
+            if processed is not None:
+                out_parts.append(processed)
+        rem = self._text_filter.flush()
+        if rem and self._last_template is not None:
+            flush_obj = {
+                "id": self._last_template.get("id", "flush"),
+                "object": self._last_template.get("object", "chat.completion.chunk"),
+                "choices": [{"index": 0, "delta": {"content": rem}, "finish_reason": None}],
+            }
+            out_parts.append(f"data: {json.dumps(flush_obj, ensure_ascii=False)}\n\n")
+        return "".join(out_parts).encode("utf-8")
 
 
 class UpstreamStatusError(Exception):
@@ -143,6 +316,14 @@ class InferenceProxy:
         self._keep_awake = keep_awake
         self._low_tps_streak: int = 0
         self._last_tps_diagnosis: list[str] = []
+        self._chat_template_kwargs_supported: bool = True
+
+    def _context_limit(self, tier_cfg: TierConfig | None = None) -> int:
+        if self._live_ring is not None:
+            return int(self._live_ring.snapshot(limit=0).get("context_limit_tokens", 32768))
+        if tier_cfg is not None and tier_cfg.num_ctx:
+            return int(tier_cfg.num_ctx)
+        return 32768
 
     async def _observe_tps(
         self,
@@ -152,10 +333,26 @@ class InferenceProxy:
         cache_n: int | None,
         decode_tps: float | None,
         ttft_ms: float | None,
+        *,
+        is_sidecar: bool = False,
+        tier_cfg: TierConfig | None = None,
     ) -> float | None:
         cache_hit_ratio: float | None = None
         if prompt_n is not None and cache_n is not None and (prompt_n + cache_n) > 0:
             cache_hit_ratio = cache_n / (prompt_n + cache_n)
+
+        if not is_sidecar and (prompt_n is not None or cache_n is not None):
+            ctx_used = int(prompt_n or 0) + int(cache_n or 0)
+            ctx_limit = self._context_limit(tier_cfg)
+            ctx_pct = (ctx_used / max(1, ctx_limit)) * 100.0
+            if ctx_pct >= 80.0:
+                logger.warning(
+                    "REQ=%s | Contesto al %.1f%% (%d/%d tok): consigliata nuova chat IDE per evitare context-shift e perdita KV cache",
+                    request_id[:8],
+                    ctx_pct,
+                    ctx_used,
+                    ctx_limit,
+                )
 
         if decode_tps is not None:
             cache_str = f"{cache_hit_ratio * 100.0:.1f}%" if cache_hit_ratio is not None else "n/a"
@@ -186,7 +383,11 @@ class InferenceProxy:
         decision: RouteDecision,
         tier_cfg: TierConfig,
         fallback_used: bool,
+        *,
+        prompt_tokens_est: int = 0,
     ) -> dict[str, str]:
+        ctx_limit = self._context_limit(tier_cfg)
+        ctx_est_pct = round(min(999.9, (max(0, prompt_tokens_est) / max(1, ctx_limit)) * 100.0), 1)
         return {
             "X-SysRouter-Request-Id": sanitize_header_value(request_id, 64),
             "X-SysRouter-Decided-Tier": decision.decided_tier.value,
@@ -201,6 +402,7 @@ class InferenceProxy:
             "X-SysRouter-Saved-Tool-Tokens": str(decision.saved_tool_tokens),
             "X-SysRouter-Pruning-Level": decision.pruning_level.value,
             "X-SysRouter-Thinking": str(decision.thinking_enabled).lower(),
+            "X-SysRouter-Context-Est-Pct": f"{ctx_est_pct:.1f}",
             "X-SysRouter-Max-Tokens-Cap": str(decision.max_tokens_cap or "none"),
             "X-SysRouter-Abstained": str(decision.abstained).lower(),
             "X-SysRouter-Latency-Ms": f"{decision.router_latency_ms:.1f}",
@@ -216,8 +418,9 @@ class InferenceProxy:
         payload: dict[str, Any],
         decision: RouteDecision,
         tier_cfg: TierConfig,
-    ) -> None:
-        """Applica cap adattivo max_tokens e controllo thinking senza rompere backend stretti."""
+    ) -> bool:
+        """Applica cap adattivo max_tokens e controllo thinking. Restituisce True se ha iniettato chat_template_kwargs."""
+        injected_ctk = False
         if decision.max_tokens_cap is not None:
             existing = payload.get("max_tokens")
             if isinstance(existing, int) and existing > 0:
@@ -234,10 +437,15 @@ class InferenceProxy:
                 payload["reasoning_effort"] = "low"
             else:
                 payload["reasoning_effort"] = "high"
-        elif tier_cfg.thinking_param_mode == ThinkingParamMode.LLAMA_CHAT_TEMPLATE_KWARGS:
+        elif (
+            tier_cfg.thinking_param_mode == ThinkingParamMode.LLAMA_CHAT_TEMPLATE_KWARGS
+            and self._chat_template_kwargs_supported
+        ):
             ctk = dict(payload.get("chat_template_kwargs") or {})
             ctk["enable_thinking"] = bool(decision.thinking_enabled)
             payload["chat_template_kwargs"] = ctk
+            injected_ctk = True
+        return injected_ctk
 
     async def execute(
         self,
@@ -307,7 +515,15 @@ class InferenceProxy:
         decision.executed_tier = target_tier
         try:
             return await self._dispatch_with_residency(
-                request_id, req, messages, trimmed_tools, target_tier, decision, cfg, fallback_used=False
+                request_id,
+                req,
+                messages,
+                trimmed_tools,
+                target_tier,
+                decision,
+                cfg,
+                fallback_used=False,
+                prompt_tokens_est=prompt_tokens_est,
             )
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError, UpstreamStatusError) as exc:
             is_retryable_status = not isinstance(exc, UpstreamStatusError) or exc.status_code >= 500
@@ -321,7 +537,15 @@ class InferenceProxy:
                 decision.executed_tier = TierName.WORKER_FAST
                 decision.reason = f"Fallback({type(exc).__name__}): {decision.reason}"
                 return await self._dispatch_with_residency(
-                    request_id, req, messages, trimmed_tools, TierName.WORKER_FAST, decision, cfg, fallback_used=True
+                    request_id,
+                    req,
+                    messages,
+                    trimmed_tools,
+                    TierName.WORKER_FAST,
+                    decision,
+                    cfg,
+                    fallback_used=True,
+                    prompt_tokens_est=prompt_tokens_est,
                 )
             await self._telemetry.record_finish(request_id, "upstream_error", None, 0.0, False, target_tier.value)
             raise
@@ -336,6 +560,8 @@ class InferenceProxy:
         decision: RouteDecision,
         cfg: RouterConfig,
         fallback_used: bool,
+        *,
+        prompt_tokens_est: int = 0,
     ) -> StreamingResponse | JSONResponse:
         tier_cfg = cfg.tiers.get(tier) or cfg.tiers[TierName.WORKER_FAST]
         payload = req.model_dump(exclude_none=True)
@@ -348,10 +574,15 @@ class InferenceProxy:
         else:
             payload["tools"] = trimmed_tools
 
-        self._apply_budget_and_thinking(payload, decision, tier_cfg)
+        injected_ctk = self._apply_budget_and_thinking(payload, decision, tier_cfg)
         if tier_cfg.backend == BackendKind.LLAMA_CPP and decision.source == RoutingSource.SIDECAR_BYPASS:
             # Protegge lo slot -np 1 Gated DeltaNet dalla sovrascrittura causata dai sidecar IDE
             payload["cache_prompt"] = False
+
+        strip_stray_think = (
+            not decision.thinking_enabled
+            and bool(cfg.output_budget.strip_stray_think_when_disabled)
+        )
 
         url = f"{tier_cfg.base_url.rstrip('/')}/chat/completions"
         headers = {
@@ -395,6 +626,8 @@ class InferenceProxy:
                     prompt_tokens=prompt_n_val,
                     cache_tokens=cache_n_val,
                     is_sidecar=is_sidecar,
+                    thinking_enabled=decision.thinking_enabled,
+                    complexity=decision.complexity.value,
                     low_tps_streak=self._low_tps_streak,
                     tps_diagnosis=self._last_tps_diagnosis,
                 )
@@ -407,12 +640,32 @@ class InferenceProxy:
             _release_lifecycle("upstream_error")
             raise
         decision.vram_switched = decision.vram_switched or switched
-        diag_headers = self._build_headers(request_id, decision, tier_cfg, fallback_used)
+        diag_headers = self._build_headers(
+            request_id,
+            decision,
+            tier_cfg,
+            fallback_used,
+            prompt_tokens_est=prompt_tokens_est,
+        )
 
         if payload.get("stream"):
             try:
                 upstream_req = self._client.build_request("POST", url, json=payload, headers=headers, timeout=timeout)
                 upstream_resp = await self._client.send(upstream_req, stream=True)
+                if upstream_resp.status_code in (400, 422) and injected_ctk:
+                    err_status = upstream_resp.status_code
+                    await upstream_resp.aread()
+                    await upstream_resp.aclose()
+                    logger.warning(
+                        "Upstream ha rifiutato chat_template_kwargs (HTTP %d): disattivo il parametro per compatibilità (#33743)",
+                        err_status,
+                    )
+                    self._chat_template_kwargs_supported = False
+                    payload.pop("chat_template_kwargs", None)
+                    upstream_req = self._client.build_request(
+                        "POST", url, json=payload, headers=headers, timeout=timeout
+                    )
+                    upstream_resp = await self._client.send(upstream_req, stream=True)
                 if upstream_resp.status_code >= 400:
                     err_body = (await upstream_resp.aread()).decode("utf-8", "ignore")[:512]
                     await upstream_resp.aclose()
@@ -426,6 +679,7 @@ class InferenceProxy:
             outcome = "ok"
             tail_buf = bytearray()
             finalized = False
+            sse_filter = _ThinkSSEFilter() if strip_stray_think else None
 
             async def _finalize_stream() -> None:
                 nonlocal finalized
@@ -445,7 +699,14 @@ class InferenceProxy:
                         total_ms = (time.perf_counter() - t_start) * 1000
                         prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
                         cache_hit_ratio = await self._observe_tps(
-                            request_id, cfg, prompt_n, cache_n, decode_tps, ttft_ms
+                            request_id,
+                            cfg,
+                            prompt_n,
+                            cache_n,
+                            decode_tps,
+                            ttft_ms,
+                            is_sidecar=is_sidecar,
+                            tier_cfg=tier_cfg,
                         )
                         await self._telemetry.record_finish(
                             request_id,
@@ -478,7 +739,16 @@ class InferenceProxy:
                             tail_buf.extend(chunk)
                             if len(tail_buf) > 8192:
                                 del tail_buf[:-8192]
-                        yield chunk
+                        if sse_filter is not None:
+                            out_chunk = sse_filter.process_chunk(chunk)
+                            if out_chunk:
+                                yield out_chunk
+                        else:
+                            yield chunk
+                    if sse_filter is not None:
+                        rem = sse_filter.finalize()
+                        if rem:
+                            yield rem
                 except (asyncio.CancelledError, GeneratorExit):
                     outcome = "client_cancelled"
                     raise
@@ -520,18 +790,40 @@ class InferenceProxy:
         total_ms_ns: float | None = None
         try:
             resp = await self._client.post(url, json=payload, headers=headers, timeout=timeout)
+            if resp.status_code in (400, 422) and injected_ctk:
+                logger.warning(
+                    "Upstream ha rifiutato chat_template_kwargs (HTTP %d): disattivo il parametro per compatibilità (#33743)",
+                    resp.status_code,
+                )
+                self._chat_template_kwargs_supported = False
+                payload.pop("chat_template_kwargs", None)
+                resp = await self._client.post(url, json=payload, headers=headers, timeout=timeout)
             if resp.status_code >= 400:
                 raise UpstreamStatusError(resp.status_code, resp.text[:512])
             body = resp.json()
+            if strip_stray_think and isinstance(body, dict):
+                body = _strip_think_from_json_body(body)
             total_ms_ns = (time.perf_counter() - t_start) * 1000
             prompt_n_ns, cache_n_ns, decode_tps_ns = _extract_llama_timings(body)
             cache_hit_ns = await self._observe_tps(
-                request_id, cfg, prompt_n_ns, cache_n_ns, decode_tps_ns, total_ms_ns
+                request_id,
+                cfg,
+                prompt_n_ns,
+                cache_n_ns,
+                decode_tps_ns,
+                total_ms_ns,
+                is_sidecar=is_sidecar,
+                tier_cfg=tier_cfg,
             )
             if decode_tps_ns is not None:
                 diag_headers["X-SysRouter-Decode-TPS"] = f"{decode_tps_ns:.2f}"
             if cache_hit_ns is not None:
                 diag_headers["X-SysRouter-Cache-Hit"] = f"{cache_hit_ns:.4f}"
+            if prompt_n_ns is not None or cache_n_ns is not None:
+                ctx_used_ns = int(prompt_n_ns or 0) + int(cache_n_ns or 0)
+                ctx_pct_ns = round(min(999.9, (ctx_used_ns / max(1, self._context_limit(tier_cfg))) * 100.0), 1)
+                diag_headers["X-SysRouter-Context-Used"] = str(ctx_used_ns)
+                diag_headers["X-SysRouter-Context-Pct"] = f"{ctx_pct_ns:.1f}"
             await self._telemetry.record_finish(
                 request_id,
                 "ok",
@@ -555,3 +847,4 @@ class InferenceProxy:
                 prompt_n_val=prompt_n_ns,
                 cache_n_val=cache_n_ns,
             )
+

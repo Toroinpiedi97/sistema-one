@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import time
 
-from app.config import OutputBudgetConfig, RouterConfig, RoutingMode
+from app.config import OutputBudgetConfig, RouterConfig, RoutingMode, ThinkingOverrideMode
 from app.router.inspector import classify_message, is_sidecar_request
 from app.schemas import (
     ChatCompletionRequest,
@@ -43,19 +43,53 @@ def apply_output_budget(decision: RouteDecision, budget: OutputBudgetConfig) -> 
     return decision
 
 
-def _finalize(decision: RouteDecision, cfg: RouterConfig) -> RouteDecision:
+def apply_thinking_override(
+    decision: RouteDecision,
+    override: ThinkingOverrideMode | str | None,
+) -> RouteDecision:
+    """Applica il toggle manuale utente (auto | on | off) preservando i sidecar IDE."""
+    if override is None:
+        return decision
+    mode = ThinkingOverrideMode(str(override).lower())
+    if mode == ThinkingOverrideMode.AUTO:
+        return decision
+    if mode == ThinkingOverrideMode.OFF:
+        decision.thinking_enabled = False
+        if "[thinking=OFF]" not in decision.reason:
+            decision.reason = f"{decision.reason} [thinking=OFF]"
+        return decision
+    # ThinkingOverrideMode.ON: forza ON su tutti i turni reali, lascia OFF sui sidecar IDE
+    if decision.source != RoutingSource.SIDECAR_BYPASS:
+        decision.thinking_enabled = True
+        if "[thinking=ON]" not in decision.reason:
+            decision.reason = f"{decision.reason} [thinking=ON]"
+    return decision
+
+
+def _finalize(
+    decision: RouteDecision,
+    cfg: RouterConfig,
+    *,
+    thinking_override: ThinkingOverrideMode | str | None = None,
+) -> RouteDecision:
     if cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers:
         decision.executed_tier = TierName.WORKER_FAST
         decision.mode = ExecutionMode.DIRECT
         if decision.decided_tier == TierName.ARCHITECT_MOE:
             decision.decided_tier = TierName.WORKER_FAST
-    return apply_output_budget(decision, cfg.output_budget)
+    decision = apply_output_budget(decision, cfg.output_budget)
+    effective_override = (
+        thinking_override if thinking_override is not None else cfg.output_budget.thinking_override
+    )
+    return apply_thinking_override(decision, effective_override)
 
 
 def evaluate_tier0(
     req: ChatCompletionRequest,
     cfg: RouterConfig,
     obs: TurnObservation,
+    *,
+    thinking_override: ThinkingOverrideMode | str | None = None,
 ) -> RouteDecision | None:
     t0 = time.perf_counter()
 
@@ -70,7 +104,7 @@ def evaluate_tier0(
             tool_profile=ToolProfile.NONE,
             pruning_level=PruningLevel.MINIMAL,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # 2. Alias modello esplicito selezionato dall'IDE
     m_low = req.model.lower()
@@ -83,7 +117,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=ToolProfile.FULL,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
     if m_low in ("sysrouter/fast", "fast", TierName.WORKER_FAST):
         dec = _make(
             TierName.WORKER_FAST,
@@ -93,7 +127,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.STANDARD,
             tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     last_msg = req.messages[-1] if req.messages else {}
     last_kind = classify_message(last_msg)
@@ -110,7 +144,7 @@ def evaluate_tier0(
                 complexity=ComplexityClass.DEEP,
                 tool_profile=ToolProfile.FULL,
             )
-            return _finalize(dec, cfg)
+            return _finalize(dec, cfg, thinking_override=thinking_override)
         if _DIR_FAST.search(last_text):
             dec = _make(
                 TierName.WORKER_FAST,
@@ -120,7 +154,7 @@ def evaluate_tier0(
                 complexity=ComplexityClass.STANDARD,
                 tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
             )
-            return _finalize(dec, cfg)
+            return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # 4. Circuit-Breaker: Consulto MoE prima, Full Architect sticky se il consulto non è bastato
     if obs.breaker_tripped:
@@ -143,7 +177,7 @@ def evaluate_tier0(
                 tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
                 pruning_level=PruningLevel.EPOCH_STANDARD,
             )
-            return _finalize(dec, cfg)
+            return _finalize(dec, cfg, thinking_override=thinking_override)
         dec = _make(
             TierName.ARCHITECT_MOE,
             RoutingSource.CIRCUIT_BREAKER_ESCALATE,
@@ -152,7 +186,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=ToolProfile.FULL,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # 5. Sessione già sticky su ARCHITECT_MOE (evita ping-pong tra turni)
     if obs.sticky_tier == TierName.ARCHITECT_MOE:
@@ -164,22 +198,23 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=obs.locked_tool_profile or ToolProfile.FULL,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # 6. Keyword architetturali valutate SOLO su veri turni HUMAN_USER
     if last_kind == TurnKind.HUMAN_USER:
         low = last_text.lower()
         for kw in cfg.architect_keywords:
             if kw.lower() in low:
+                unified_only = cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers
                 dec = _make(
-                    TierName.ARCHITECT_MOE,
+                    TierName.WORKER_FAST if unified_only else TierName.ARCHITECT_MOE,
                     RoutingSource.HEURISTIC_FASTPATH,
                     f"Keyword utente: '{kw}'",
                     t0,
-                    complexity=ComplexityClass.DEEP,
-                    tool_profile=ToolProfile.FULL,
+                    complexity=ComplexityClass.WORKER_THINK if unified_only else ComplexityClass.DEEP,
+                    tool_profile=obs.locked_tool_profile or ToolProfile.FULL,
                 )
-                return _finalize(dec, cfg)
+                return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # 7. Tool output pulito (sia role=tool sia Cline/Roo tool-in-user) -> resta sul worker senza interrogare S1
     if last_kind == TurnKind.TOOL_OUTPUT and obs.latest_error_sig is None:
@@ -192,10 +227,21 @@ def evaluate_tier0(
             tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
             pruning_level=PruningLevel.EPOCH_STANDARD,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # In modalità unified senza System 1 attivo, risolve direttamente su worker_fast
     if cfg.routing_mode == RoutingMode.UNIFIED and not cfg.system1.enabled:
+        if obs.latest_error_sig is not None and cfg.output_budget.enabled:
+            dec = _make(
+                TierName.WORKER_FAST,
+                RoutingSource.HEURISTIC_FASTPATH,
+                "Errore rilevato nel turno -> adaptive thinking",
+                t0,
+                complexity=ComplexityClass.WORKER_THINK,
+                tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
+                pruning_level=PruningLevel.MINIMAL,
+            )
+            return _finalize(dec, cfg, thinking_override=thinking_override)
         dec = _make(
             TierName.WORKER_FAST,
             RoutingSource.HEURISTIC_FASTPATH,
@@ -205,7 +251,7 @@ def evaluate_tier0(
             tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
             pruning_level=PruningLevel.MINIMAL,
         )
-        return _finalize(dec, cfg)
+        return _finalize(dec, cfg, thinking_override=thinking_override)
 
     # Turno umano ambiguo su sessione worker: lascia decidere System 1 (Laya multi-testa su CPU)
     return None

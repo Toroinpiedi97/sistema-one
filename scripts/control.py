@@ -39,6 +39,7 @@ from app.system.control_recipes import (
     check_recipe_precondition,
     get_system_state,
     recipe_to_dict,
+    set_router_thinking_mode,
     step_to_command,
 )
 from app.system.diagnostics import _is_port_free
@@ -82,6 +83,10 @@ def _kill_proc_tree(pid: int) -> None:
 
 class RunRequest(BaseModel):
     recipe_id: str
+
+
+class ThinkingToggleRequest(BaseModel):
+    mode: str
 
 
 StepRunner = Callable[[RecipeStep, list[str], Callable[[str], None], threading.Event], int]
@@ -427,6 +432,69 @@ def _render_webui_html(token: str) -> str:
       white-space: pre-wrap;
       word-break: break-word;
     }}
+    .ctx-row {{
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin: 8px 0 10px 0;
+      flex-wrap: wrap;
+    }}
+    .ctx-track {{
+      flex: 1 1 240px;
+      height: 10px;
+      border-radius: 999px;
+      background: #0f172a;
+      border: 1px solid var(--border);
+      overflow: hidden;
+    }}
+    .ctx-fill {{
+      height: 100%;
+      width: 0%;
+      transition: width 0.25s ease;
+      background: var(--ok);
+    }}
+    .ctx-fill.warn {{ background: #fbbf24; }}
+    .ctx-fill.critical {{ background: var(--err); }}
+    .ctx-warn-banner {{
+      display: none;
+      margin-bottom: 8px;
+      padding: 6px 10px;
+      border-radius: 8px;
+      font-size: 0.82rem;
+      border: 1px solid rgba(251,191,36,0.45);
+      background: rgba(251,191,36,0.12);
+      color: #fde68a;
+    }}
+    .ctx-warn-banner.critical {{
+      border-color: rgba(248,113,113,0.55);
+      background: rgba(248,113,113,0.15);
+      color: #fecaca;
+    }}
+    .think-controls {{
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      margin-bottom: 8px;
+    }}
+    .think-controls .label {{
+      font-size: 0.82rem;
+      color: var(--muted);
+      margin-right: 4px;
+    }}
+    .btn.seg {{
+      padding: 4px 10px;
+      font-size: 0.78rem;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid var(--border);
+    }}
+    .btn.seg.active {{
+      background: var(--accent);
+      color: #082f49;
+      border-color: var(--accent);
+      font-weight: 700;
+    }}
   </style>
 </head>
 <body>
@@ -458,6 +526,17 @@ def _render_webui_html(token: str) -> str:
       <h2>Inferenza Live (Anello In-Memory)</h2>
       <div class="console">
         <div class="metrics" id="live-metrics" style="margin-bottom:8px;"></div>
+        <div class="ctx-row">
+          <div style="font-size:0.82rem; color: var(--muted);" id="ctx-label">Contesto: n/d</div>
+          <div class="ctx-track"><div class="ctx-fill" id="ctx-fill"></div></div>
+        </div>
+        <div class="ctx-warn-banner" id="ctx-warn-banner"></div>
+        <div class="think-controls">
+          <span class="label">Thinking Qwen4 (a caldo):</span>
+          <button class="btn seg" id="btn-think-auto" type="button">Auto</button>
+          <button class="btn seg" id="btn-think-on" type="button">Sempre ON</button>
+          <button class="btn seg" id="btn-think-off" type="button">Sempre OFF</button>
+        </div>
         <pre id="live-recent" style="max-height:140px;">Nessun turno completato ancora.</pre>
       </div>
     </section>
@@ -545,13 +624,54 @@ def _render_webui_html(token: str) -> str:
       wrap.style.display = "block";
       const m = document.getElementById("live-metrics");
       m.innerHTML = "";
+      const thinkMode = (live.thinking_override || "auto").toUpperCase();
+      const thinkRatio = live.thinking_on_ratio !== null && live.thinking_on_ratio !== undefined
+        ? ` (${{(live.thinking_on_ratio * 100).toFixed(0)}}% ON)`
+        : "";
       m.append(
         el("div", {{class: live.active_requests > 0 ? "pill on" : "pill"}}, `Richieste attive: ${{live.active_requests}}`),
         el("div", {{class: "pill"}}, `Ultimo TPS: ${{live.last_decode_tps ?? "n/d"}} tok/s`),
         el("div", {{class: "pill"}}, `Media TPS: ${{live.avg_decode_tps ?? "n/d"}} tok/s`),
         el("div", {{class: "pill"}}, `Cache Hit: ${{live.avg_cache_hit_ratio !== null ? (live.avg_cache_hit_ratio * 100).toFixed(1) + "%" : "n/d"}}`),
+        el("div", {{class: "pill"}}, `Thinking: ${{thinkMode}}${{thinkRatio}}`),
         el("div", {{class: "pill"}}, `Turni completati: ${{live.total_completed}}`)
       );
+
+      // Context-Window Meter (soglie 70% giallo / 85% rosso)
+      const ctxLabel = document.getElementById("ctx-label");
+      const ctxFill = document.getElementById("ctx-fill");
+      const ctxBanner = document.getElementById("ctx-warn-banner");
+      const ctxLimit = live.context_limit_tokens || 32768;
+      if (live.context_used_tokens !== null && live.context_used_tokens !== undefined) {{
+        const pct = live.context_pct ?? 0;
+        ctxLabel.textContent = `Contesto: ${{live.context_used_tokens}} / ${{ctxLimit}} tok (${{pct.toFixed(1)}}%)`;
+        ctxFill.style.width = `${{Math.min(100, Math.max(0, pct))}}%`;
+        ctxFill.className = "ctx-fill" + (live.context_status === "critical" ? " critical" : (live.context_status === "warn" ? " warn" : ""));
+        if (live.context_status === "critical") {{
+          ctxBanner.style.display = "block";
+          ctxBanner.className = "ctx-warn-banner critical";
+          ctxBanner.textContent = `Contesto al ${{pct.toFixed(1)}}% (>= 85%): apri una nuova chat nell'IDE per evitare context-shift e azzeramento della KV cache.`;
+        }} else if (live.context_status === "warn") {{
+          ctxBanner.style.display = "block";
+          ctxBanner.className = "ctx-warn-banner";
+          ctxBanner.textContent = `Contesto al ${{pct.toFixed(1)}}% (>= 70%): finestra quasi piena, preparati ad aprire una nuova chat IDE.`;
+        }} else {{
+          ctxBanner.style.display = "none";
+        }}
+      }} else {{
+        ctxLabel.textContent = `Contesto: 0 / ${{ctxLimit}} tok (0.0%)`;
+        ctxFill.style.width = "0%";
+        ctxFill.className = "ctx-fill";
+        ctxBanner.style.display = "none";
+      }}
+
+      // Evidenzia bottone Thinking attivo
+      const activeMode = (live.thinking_override || "auto").toLowerCase();
+      for (const mode of ["auto", "on", "off"]) {{
+        const btn = document.getElementById("btn-think-" + mode);
+        if (btn) btn.className = "btn seg" + (activeMode === mode ? " active" : "");
+      }}
+
       const recentEl = document.getElementById("live-recent");
       if (!live.recent || live.recent.length === 0) {{
         recentEl.textContent = "Nessun turno completato ancora.";
@@ -560,8 +680,10 @@ def _render_webui_html(token: str) -> str:
           const tps = r.decode_tps !== null ? `${{r.decode_tps}} tok/s` : "n/d";
           const hit = r.cache_hit_ratio !== null ? `${{(r.cache_hit_ratio * 100).toFixed(0)}}%` : "n/d";
           const ttft = r.ttft_ms !== null ? `${{Math.round(r.ttft_ms)}}ms` : "n/d";
-          const tag = r.sidecar ? " [sidecar]" : "";
-          return `${{r.req_id}} | ${{r.outcome}} | TPS=${{tps}} | cache=${{hit}} | TTFT=${{ttft}}${{tag}}`;
+          const ctx = r.context_tokens !== null && r.context_tokens !== undefined ? ` | ctx=${{r.context_tokens}}` : "";
+          const thinkTag = r.thinking === true ? " [think]" : (r.thinking === false ? " [fast]" : "");
+          const tag = r.sidecar ? " [sidecar]" : thinkTag;
+          return `${{r.req_id}} | ${{r.outcome}} | TPS=${{tps}} | cache=${{hit}} | TTFT=${{ttft}}${{ctx}}${{tag}}`;
         }}).join("\\n");
       }}
     }}
@@ -643,6 +765,26 @@ def _render_webui_html(token: str) -> str:
       await refresh();
     }}
 
+    async function setThinkingMode(mode) {{
+      const resp = await fetch("/api/thinking", {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/json",
+          "X-Omen-Token": OMEN_TOKEN
+        }},
+        body: JSON.stringify({{ mode }})
+      }});
+      if (!resp.ok) {{
+        const err = await resp.json().catch(() => ({{ detail: "Errore HTTP " + resp.status }}));
+        alert(err.detail || "Impossibile cambiare modalità Thinking");
+      }}
+      await refresh();
+    }}
+
+    for (const mode of ["auto", "on", "off"]) {{
+      document.getElementById("btn-think-" + mode).onclick = () => setThinkingMode(mode);
+    }}
+
     document.getElementById("btn-cancel").onclick = async () => {{
       await fetch("/api/cancel", {{
         method: "POST",
@@ -668,6 +810,7 @@ def create_control_app(
     *,
     runner: JobRunner | None = None,
     state_provider: Callable[[], dict[str, Any]] | None = None,
+    thinking_setter: Callable[[str, dict[str, Any]], dict[str, Any]] | None = None,
     ui_token: str | None = None,
     models_dir_override: Path | None = None,
 ) -> FastAPI:
@@ -676,6 +819,15 @@ def create_control_app(
     get_state = state_provider or (
         lambda: get_system_state(preset_path, models_dir_override=models_dir_override)
     )
+
+    def _default_set_thinking(mode: str, state: dict[str, Any]) -> dict[str, Any]:
+        return set_router_thinking_mode(
+            str(state.get("router_base_url") or "http://127.0.0.1:4000"),
+            Path(str(state.get("runtime_dir") or (_REPO_ROOT / ".runtime"))),
+            mode,
+        )
+
+    apply_thinking = thinking_setter or _default_set_thinking
 
     app = FastAPI(title="Sistema One Control Center", docs_url=None, redoc_url=None)
 
@@ -728,6 +880,21 @@ def create_control_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return JSONResponse(status_code=202, content=snap)
+
+    @app.post("/api/thinking")
+    def api_thinking(body: ThinkingToggleRequest, request: Request) -> JSONResponse:
+        _assert_loopback_and_csrf(request, token, require_token=True)
+        mode = str(body.mode or "").strip().lower()
+        if mode not in {"auto", "on", "off"}:
+            raise HTTPException(status_code=400, detail=f"Modalità thinking non valida: '{body.mode}' (auto | on | off)")
+        state = get_state()
+        if not state.get("engine_running"):
+            raise HTTPException(status_code=409, detail="Il motore non è attivo. Avvialo prima di cambiare Thinking.")
+        try:
+            res = apply_thinking(mode, state)
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+        return JSONResponse(res)
 
     @app.post("/api/cancel")
     def api_cancel(request: Request) -> JSONResponse:
@@ -865,10 +1032,22 @@ def run_cli_wizard(
         if running and isinstance(live, dict):
             tps_s = f"{live['avg_decode_tps']} tok/s" if live.get("avg_decode_tps") is not None else "n/d"
             hit_s = f"{live['avg_cache_hit_ratio'] * 100:.1f}%" if live.get("avg_cache_hit_ratio") is not None else "n/d"
+            think_mode = str(live.get("thinking_override") or "auto").upper()
             output_fn(
                 f"Live   : attive={live.get('active_requests', 0)} | TPS medio={tps_s} | "
-                f"cache_hit={hit_s} | turni={live.get('total_completed', 0)}"
+                f"cache_hit={hit_s} | thinking={think_mode} | turni={live.get('total_completed', 0)}"
             )
+            ctx_used = live.get("context_used_tokens")
+            ctx_limit = live.get("context_limit_tokens") or 32768
+            ctx_pct = live.get("context_pct")
+            ctx_status = live.get("context_status")
+            if ctx_used is not None and ctx_pct is not None:
+                warn_tag = ""
+                if ctx_status == "critical":
+                    warn_tag = " [CRITICO: apri una nuova chat IDE per evitare context-shift!]"
+                elif ctx_status == "warn":
+                    warn_tag = " [ATTENZIONE: finestra quasi piena]"
+                output_fn(f"Contesto: {ctx_used}/{ctx_limit} tok ({ctx_pct:.1f}%){warn_tag}")
 
         rec_coding = " (Consigliato)" if (installed and not running) else ""
         rec_stop = " (Consigliato)" if running else ""
@@ -884,6 +1063,8 @@ def run_cli_wizard(
         else:
             output_fn("  [5] Trova impostazioni più veloci per questo PC (Auto-Tune)")
         output_fn(f"  [6] Installa o cambia modello GGUF{rec_model}")
+        if running:
+            output_fn("  [T] Cambia Thinking Qwen4 a caldo (Auto / Sempre ON / Sempre OFF)")
         output_fn("  [S] Stato dettagliato GPU / RAM / processi")
         output_fn("  [W] Apri WebUI locale (http://127.0.0.1:4040)")
         output_fn("  [0] Esci")
@@ -900,6 +1081,32 @@ def run_cli_wizard(
 
         if choice == "w":
             launch_web()
+            continue
+
+        if choice == "t":
+            if not running:
+                output_fn("Il motore non è attivo. Avvialo prima di cambiare Thinking.")
+                continue
+            output_fn("\nModalità Thinking Qwen4 (cambio istantaneo senza riavvio):")
+            output_fn("  [1] AUTO (adattivo: ON su errori/debug/@deep, OFF su step meccanici/@fast)")
+            output_fn("  [2] ON   (sempre attivo sui turni reali)")
+            output_fn("  [3] OFF  (sempre spento, massima velocità)")
+            output_fn("  [0] Indietro")
+            try:
+                sub = input_fn("Scelta [1/2/3/0]: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            mode_map = {"1": "auto", "2": "on", "3": "off", "auto": "auto", "on": "on", "off": "off"}
+            if sub in mode_map:
+                try:
+                    res = set_router_thinking_mode(
+                        str(state.get("router_base_url") or "http://127.0.0.1:4000"),
+                        Path(str(state.get("runtime_dir") or (_REPO_ROOT / ".runtime"))),
+                        mode_map[sub],
+                    )
+                    output_fn(f"[OK] Thinking impostato a caldo -> {str(res.get('mode', mode_map[sub])).upper()}")
+                except Exception as exc:
+                    output_fn(f"[ERRORE] Impossibile aggiornare Thinking: {exc}")
             continue
 
         if choice == "s":

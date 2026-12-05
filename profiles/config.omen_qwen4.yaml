@@ -24,7 +24,17 @@ tool_trimming:
   allow_drop_on_short_turns: 0
 
 output_budget:
-  enabled: false
+  enabled: true
+  trivial_max_tokens: null
+  standard_max_tokens: null
+  worker_think_max_tokens: null
+  deep_max_tokens: null
+  trivial_thinking: false
+  standard_thinking: false
+  worker_think_thinking: true
+  deep_thinking: true
+  thinking_override: "auto"
+  strip_stray_think_when_disabled: true
 
 optimizer:
   enabled: true
@@ -60,7 +70,22 @@ pruning:
   # OFF su Gated DeltaNet: potare il passato invalida la cache ricorrente
   enabled: false
 
-architect_keywords: []
+architect_keywords:
+  - "architettura"
+  - "architecture"
+  - "refactor"
+  - "race condition"
+  - "deadlock"
+  - "memory leak"
+  - "security"
+  - "vulnerabilit"
+  - "root cause"
+  - "perché fallisce"
+  - "perche fallisce"
+  - "ottimizza"
+  - "progetta"
+  - "design pattern"
+  - "concorrenza"
 
 tiers:
   worker_fast:
@@ -70,5 +95,5 @@ tiers:
     api_key: "${LLAMA_API_KEY:-local}"
     timeout_s: 300.0
     is_local: true
-    # "none" di default finché il payload thinking non è validato su llama.cpp#33743
-    thinking_param_mode: "none"
+    # Controllo thinking adattivo + toggle live (auto/on/off) con fallback automatico anti-#33743
+    thinking_param_mode: "llama_chat_template_kwargs"
