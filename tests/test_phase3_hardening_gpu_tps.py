@@ -141,7 +141,8 @@ def test_gpu_controller_profiles_vram_hogs_cuda_env_and_release(tmp_path: Path) 
 def test_secret_token_file_0600_and_telemetry_redaction(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     tok_path = tmp_path / "admin.token"
     write_secret_file(tok_path, "ephemeral-secret-42")
-    assert stat.S_IMODE(tok_path.stat().st_mode) == 0o600
+    if os.name != "nt":
+        assert stat.S_IMODE(tok_path.stat().st_mode) == 0o600
 
     monkeypatch.delenv("SYSROUTER_ADMIN_TOKEN", raising=False)
     assert resolve_admin_token(token_file=tok_path) == "ephemeral-secret-42"

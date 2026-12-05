@@ -192,9 +192,10 @@ def _resume_process_threads(pid: int, *, kernel32: Any | None = None) -> bool:
     k32 = kernel32 if kernel32 is not None else (_K32 if os.name == "nt" else None)
     if k32 is None:
         return True
+    if hasattr(k32, "resume_pid"):
+        return bool(k32.resume_pid(pid))
     if os.name != "nt":
-        # Percorso test iniettato su POSIX
-        return bool(getattr(k32, "resume_pid", lambda _pid: True)(pid))
+        return True
     snap = k32.CreateToolhelp32Snapshot(_TH32CS_SNAPTHREAD, 0)
     if not snap or snap == _INVALID_HANDLE:
         return False

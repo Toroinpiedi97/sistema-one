@@ -142,8 +142,7 @@ def test_windows_job_controller_and_power_throttling_fallback() -> None:
     assert proc.pid == 4321
     assert captured_kwargs["creationflags"] & CREATE_SUSPENDED
     assert assigned == [(0x1_0000_0042, 0x2_0000_0099)]
-    if hasattr(fk, "resume_pid") and job._is_win and __import__("os").name != "nt":
-        assert resumed_pids == [4321]
+    assert resumed_pids == [4321]
     assert job.terminate() is True
     assert terminated == [0x1_0000_0042]
     job.close()
