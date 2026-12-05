@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import json
 import logging
 import os
 import platform
 import shutil
 import subprocess
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 from typing import Any
 
 import psutil
@@ -79,6 +81,7 @@ class SavedProcState:
     name: str
     prev_nice: int | None = None
     was_suspended: bool = False
+    create_time: float | None = None
 
 
 class ResourceOptimizer:
@@ -86,14 +89,59 @@ class ResourceOptimizer:
     'AI Focus Mode' cross-platform (Windows 11 + Linux) per HP Omen Max AI:
     - Ispeziona VRAM GPU (nvidia-smi), RAM e CPU (psutil).
     - Identifica app pesanti in background che rubano VRAM/RAM agli LLM.
-    - Protegge con hard-guard OS, IDE, terminali e motori LLM (Ollama/Colibri/Sistema One).
+    - Protegge con hard-guard OS, IDE, terminali e motori LLM (Ollama/Colibri/llama-server/Sistema One).
     - Supporta 3 azioni: throttle (priorità bassa), suspend (reversibile), terminate (solo app chiudibili).
-    - Eleva la priorità dei processi LLM/router utili e permette il ripristino pulito (`restore`).
+    - Persiste lo stato su disco (.runtime/ai_focus_state.json) con create_time guard per restore cross-processo.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, state_path: str | Path = ".runtime/ai_focus_state.json") -> None:
         self._is_windows = platform.system().lower() == "windows"
+        self._state_path = Path(state_path)
         self._saved_states: dict[int, SavedProcState] = {}
+
+    @property
+    def state_path(self) -> Path:
+        return self._state_path
+
+    def _save_state_to_disk(self) -> None:
+        if not self._saved_states:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            payload = {
+                "version": 1,
+                "processes": [asdict(s) for s in self._saved_states.values()],
+            }
+            tmp_path = self._state_path.with_suffix(self._state_path.suffix + ".tmp")
+            tmp_path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp_path, self._state_path)
+        except Exception as exc:
+            logger.warning("Impossibile salvare stato AI Focus su %s: %s", self._state_path, exc)
+
+    def _load_state_from_disk(self) -> None:
+        if not self._state_path.exists():
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+            for item in raw.get("processes", []):
+                pid = int(item["pid"])
+                if pid not in self._saved_states:
+                    self._saved_states[pid] = SavedProcState(
+                        pid=pid,
+                        name=str(item.get("name", "")),
+                        prev_nice=item.get("prev_nice"),
+                        was_suspended=bool(item.get("was_suspended", False)),
+                        create_time=item.get("create_time"),
+                    )
+        except Exception as exc:
+            logger.warning("Impossibile leggere stato AI Focus da %s: %s", self._state_path, exc)
+
+    def _clear_state_file(self) -> None:
+        try:
+            if self._state_path.exists():
+                self._state_path.unlink()
+        except Exception as exc:
+            logger.debug("Impossibile rimuovere %s: %s", self._state_path, exc)
 
     def _query_nvidia_smi(self) -> GpuSnapshot:
         smi = shutil.which("nvidia-smi")
@@ -246,8 +294,15 @@ class ResourceOptimizer:
             return getattr(psutil, "HIGH_PRIORITY_CLASS", 0x0080)
         return -5
 
+    def _safe_create_time(self, proc: psutil.Process) -> float | None:
+        try:
+            return float(proc.create_time())
+        except Exception:
+            return None
+
     def _apply_low_priority(self, proc: psutil.Process, norm_name: str) -> str:
         prev = proc.nice()
+        ctime = self._safe_create_time(proc)
         target = self._low_priority_value()
         proc.nice(target)
         # Su Windows/Linux abbassa anche la priorità I/O se supportato
@@ -259,14 +314,21 @@ class ResourceOptimizer:
                     proc.ionice(getattr(psutil, "IOPRIO_CLASS_IDLE", 3))
             except Exception:
                 pass
-        self._saved_states.setdefault(proc.pid, SavedProcState(pid=proc.pid, name=norm_name, prev_nice=prev))
+        self._saved_states.setdefault(
+            proc.pid,
+            SavedProcState(pid=proc.pid, name=norm_name, prev_nice=prev, create_time=ctime),
+        )
         return "throttled"
 
     def _apply_high_priority(self, proc: psutil.Process, norm_name: str) -> str:
         prev = proc.nice()
+        ctime = self._safe_create_time(proc)
         target = self._high_priority_value()
         proc.nice(target)
-        self._saved_states.setdefault(proc.pid, SavedProcState(pid=proc.pid, name=norm_name, prev_nice=prev))
+        self._saved_states.setdefault(
+            proc.pid,
+            SavedProcState(pid=proc.pid, name=norm_name, prev_nice=prev, create_time=ctime),
+        )
         return "boosted"
 
     def optimize(
@@ -285,6 +347,8 @@ class ResourceOptimizer:
         - `action=TERMINATE`: chiude gentilmente SOLO i processi presenti in `cfg.closable_apps` (mai browser/IDE se non inclusi).
         - `boost_llms=True`: eleva la priorità di Ollama, Colibri, llama-server e Sistema One.
         """
+        if cfg.state_file and self._state_path == Path(".runtime/ai_focus_state.json"):
+            self._state_path = Path(cfg.state_file)
         chosen_action = action or cfg.default_action
         do_boost = cfg.boost_llm_priority if boost_llms is None else boost_llms
 
@@ -342,9 +406,10 @@ class ResourceOptimizer:
                     record["status"] = self._apply_low_priority(proc, norm)
                 elif effective_action == OptimizerAction.SUSPEND:
                     prev = proc.nice()
+                    ctime = self._safe_create_time(proc)
                     proc.suspend()
                     self._saved_states[pid] = SavedProcState(
-                        pid=pid, name=norm, prev_nice=prev, was_suspended=True
+                        pid=pid, name=norm, prev_nice=prev, was_suspended=True, create_time=ctime
                     )
                     record["status"] = "suspended"
                 elif effective_action == OptimizerAction.TERMINATE:
@@ -354,6 +419,9 @@ class ResourceOptimizer:
             except (psutil.NoSuchProcess, psutil.AccessDenied) as exc:
                 record["status"] = f"skipped({type(exc).__name__})"
                 skipped.append(record)
+
+        if not dry_run and self._saved_states:
+            self._save_state_to_disk()
 
         return {
             "dry_run": dry_run,
@@ -372,13 +440,20 @@ class ResourceOptimizer:
         }
 
     def restore(self) -> dict[str, Any]:
-        """Ripristina tutti i processi sospesi o con priorità modificata da AI Focus Mode."""
+        """Ripristina tutti i processi sospesi o con priorità modificata da AI Focus Mode (anche cross-processo)."""
+        self._load_state_from_disk()
         restored: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
 
         for pid, saved in list(self._saved_states.items()):
             try:
                 proc = psutil.Process(pid)
+                # Guard anti PID-reuse: verifica create_time prima di toccare il processo
+                if saved.create_time is not None:
+                    actual_ctime = self._safe_create_time(proc)
+                    if actual_ctime is not None and abs(actual_ctime - saved.create_time) > 1.0:
+                        failed.append({"pid": pid, "name": saved.name, "error": "PidReused"})
+                        continue
                 if saved.was_suspended:
                     proc.resume()
                 if saved.prev_nice is not None:
@@ -388,6 +463,8 @@ class ResourceOptimizer:
                 failed.append({"pid": pid, "name": saved.name, "error": type(exc).__name__})
             finally:
                 self._saved_states.pop(pid, None)
+
+        self._clear_state_file()
 
         return {
             "restored_count": len(restored),

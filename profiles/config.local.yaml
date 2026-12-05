@@ -64,7 +64,7 @@ output_budget:
 
 optimizer:
   enabled: true
-  auto_optimize_on_start: true
+  auto_optimize_on_start: false
   default_action: "throttle"
   min_free_vram_mb: 9000
   min_free_ram_mb: 10000

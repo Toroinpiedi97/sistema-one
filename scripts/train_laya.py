@@ -158,6 +158,7 @@ def main() -> None:
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--export-merged", type=Path, default=None, help="Salva il dataset unito in JSONL")
     parser.add_argument("--reload-url", type=str, default=None, help="Chiama POST /v1/admin/reload al termine")
+    parser.add_argument("--token", type=str, default=None, help="Bearer token admin (default: $SYSROUTER_ADMIN_TOKEN)")
     args = parser.parse_args()
 
     seeds = load_seed_examples(args.seeds)
@@ -174,9 +175,12 @@ def main() -> None:
 
     ok = train_laya_cpu(merged, args.base_model, args.variant, args.out, args.threads)
     if ok and args.reload_url:
+        import os
         import httpx
 
-        resp = httpx.post(args.reload_url, timeout=15.0)
+        token = (args.token or os.getenv("SYSROUTER_ADMIN_TOKEN", "")).strip()
+        headers = {"Authorization": f"Bearer {token}"} if token else {}
+        resp = httpx.post(args.reload_url, headers=headers, timeout=15.0)
         print(f"Hot-reload {args.reload_url} -> HTTP {resp.status_code}: {resp.text}")
 
 

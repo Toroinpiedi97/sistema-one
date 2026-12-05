@@ -41,6 +41,8 @@ class SessionState:
     last_request_id: str | None = None
     last_seen_ts: float = field(default_factory=time.monotonic)
     total_consults: int = 0
+    consult_attempts: int = 0
+    consult_successes: int = 0
 
 
 class SessionStore:
@@ -212,15 +214,42 @@ class SessionStore:
             if state.locked_tool_profile is None or profile == ToolProfile.FULL:
                 state.locked_tool_profile = profile
 
-    def record_request_id(self, session_key: str, request_id: str, consult_used: bool = False) -> None:
+    def record_request_id(
+        self,
+        session_key: str,
+        request_id: str,
+        consult_used: bool = False,
+        *,
+        consult_attempted: bool = False,
+        consult_succeeded: bool | None = None,
+    ) -> None:
         state = self._sessions.get(session_key)
-        if state:
-            state.last_request_id = request_id
-            if consult_used:
-                state.total_consults += 1
-                # Reset dello streak dopo il consulto per evitare consulti in loop sul turno successivo
-                state.same_error_streak = 0
-                state.consecutive_error_turns = 0
+        if not state:
+            return
+        state.last_request_id = request_id
+        if consult_used and not consult_attempted:
+            consult_attempted = True
+            if consult_succeeded is None:
+                consult_succeeded = True
+        if consult_attempted:
+            state.consult_attempts += 1
+            state.total_consults = state.consult_attempts
+        if consult_succeeded:
+            state.consult_successes += 1
+            # Reset dello streak solo su consulto riuscito: su timeout/fallimento scala al turno successivo
+            state.same_error_streak = 0
+            state.consecutive_error_turns = 0
+
+    def record_consult_outcome(self, session_key: str, succeeded: bool) -> None:
+        state = self._sessions.get(session_key)
+        if not state:
+            return
+        state.consult_attempts += 1
+        state.total_consults = state.consult_attempts
+        if succeeded:
+            state.consult_successes += 1
+            state.same_error_streak = 0
+            state.consecutive_error_turns = 0
 
     def snapshot_stats(self) -> dict[str, Any]:
         return {

@@ -20,6 +20,9 @@ dev = [
 laya = [
     "laya>=0.5.0",
 ]
+hf = [
+    "huggingface-hub>=1.0.0",
+]
 
 [tool.setuptools.packages.find]
 include = ["app*"]

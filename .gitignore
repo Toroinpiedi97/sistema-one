@@ -14,4 +14,6 @@ sysrouter_telemetry.db*
 .env
 .env.local
 data/
-models/
+/models/
+.runtime/
+logs/

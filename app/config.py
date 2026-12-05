@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.schemas import TierName
 
@@ -34,6 +34,12 @@ def _expand_env_vars(value: Any) -> Any:
 class BackendKind(StrEnum):
     OLLAMA = "ollama"
     OPENAI_COMPAT = "openai_compat"
+    LLAMA_CPP = "llama_cpp"
+
+
+class RoutingMode(StrEnum):
+    DUAL_TIER = "dual_tier"
+    UNIFIED = "unified"
 
 
 class System1Engine(StrEnum):
@@ -45,6 +51,7 @@ class ThinkingParamMode(StrEnum):
     NONE = "none"
     OLLAMA_THINK = "ollama_think"
     REASONING_EFFORT = "reasoning_effort"
+    LLAMA_CHAT_TEMPLATE_KWARGS = "llama_chat_template_kwargs"
 
 
 class TierConfig(BaseModel):
@@ -175,6 +182,7 @@ class OptimizerConfig(BaseModel):
     """Ottimizzatore risorse GPU/CPU/RAM ('AI Focus Mode') per dare priorità massima agli LLM."""
     enabled: bool = True
     auto_optimize_on_start: bool = False
+    state_file: str = ".runtime/ai_focus_state.json"
     default_action: OptimizerAction = OptimizerAction.THROTTLE
     min_free_vram_mb: int = 9000
     min_free_ram_mb: int = 10000
@@ -284,6 +292,7 @@ class OptimizerConfig(BaseModel):
 class RouterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
+    routing_mode: RoutingMode = RoutingMode.DUAL_TIER
     virtual_model_name: str = "sysrouter/auto"
     shadow_mode: bool = False
     sqlite_path: str = "sysrouter_telemetry.db"
@@ -298,6 +307,12 @@ class RouterConfig(BaseModel):
     pruning: PruningConfig = Field(default_factory=PruningConfig)
     architect_keywords: list[str] = Field(default_factory=list)
     tiers: dict[TierName, TierConfig]
+
+    @model_validator(mode="after")
+    def _validate_tiers_for_mode(self) -> RouterConfig:
+        if TierName.WORKER_FAST not in self.tiers:
+            raise ValueError("La configurazione richiede sempre il tier 'worker_fast'.")
+        return self
 
 
 class ConfigManager:

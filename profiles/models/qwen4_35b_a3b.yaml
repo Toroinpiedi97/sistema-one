@@ -1,0 +1,99 @@
+# Preset modulare per HP Omen Max AI (RTX 5070 Ti 12 GiB VRAM, 32 GiB RAM, Ryzen AI 9)
+# Per futuri modelli MoE/ibridi: duplica questo file in profiles/models/<nome>.yaml
+# e avvia con: python scripts/engine.py up --preset profiles/models/<nome>.yaml
+
+name: "qwen4-35b-a3b"
+default_variant: "iq4_xs"
+models_dir: "models/gguf"
+min_llama_build: 12969
+llama_host: "127.0.0.1"
+llama_port: 8081
+router_config: "profiles/config.omen_qwen4.yaml"
+
+# Soglie preflight hardware (margine 5-10% su 12 GiB VRAM / 32 GiB RAM)
+preflight:
+  min_free_vram_gib: 9.5
+  min_free_ram_gib: 16.0
+  min_disk_margin_gb: 5.0
+
+# Soglie benchmark (Q4 utente)
+bench_gates:
+  min_decode_tps: 20.0
+  max_ttft_cached_s: 5.0
+  max_ttft_cold_16k_s: 60.0
+  min_cache_hit_ratio: 0.80
+
+# Flag base sicuri per llama-server su qwen4exp:
+# - MAI --spec-draft-n-max >= 2 finché ggml-org/llama.cpp#33673 è aperto
+# - --no-mmproj per non sprecare VRAM su vision encoder
+# - -ot per_layer_token_embd=CPU per tenere Engram su mmap/NVMe
+base_args:
+  - "-c"
+  - "32768"
+  - "-np"
+  - "1"
+  - "-fa"
+  - "on"
+  - "-ctk"
+  - "q8_0"
+  - "-ctv"
+  - "q8_0"
+  - "--no-mmproj"
+  - "--load-mode"
+  - "mmap"
+  - "--lazy-mode"
+  - "on"
+  - "-ot"
+  - "per_layer_token_embd=CPU"
+  - "--fit"
+  - "on"
+  - "--fit-target"
+  - "1536"
+  - "--fit-ctx"
+  - "32768"
+  - "--spec-type"
+  - "none"
+  - "--jinja"
+
+# Ordine raccomandato su 32 GiB RAM (1 quant alla volta):
+# 1) iq4_xs -> 2) q4_k_m -> 3) q5_k_m solo se RAM residua >= 3.2 GiB
+variants:
+  iq4_xs:
+    repo_id: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
+    revision: "main"
+    filename: "OpenUncensored_Qwen4-35B-A3B-Uncensored-IQ4_XS.gguf"
+    expected_size_gb: 32.3
+    sha256: null
+    extra_args: []
+
+  q4_k_m:
+    repo_id: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
+    revision: "main"
+    filename: "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q4_K_M.gguf"
+    expected_size_gb: 37.4
+    sha256: null
+    extra_args: []
+
+  q5_k_m:
+    repo_id: "bartowski/OpenUncensored_Qwen4-35B-A3B-Uncensored-GGUF"
+    revision: "main"
+    filename: "OpenUncensored_Qwen4-35B-A3B-Uncensored-Q5_K_M.gguf"
+    expected_size_gb: 43.2
+    sha256: null
+    extra_args: []
+
+  base_iq4_xs:
+    repo_id: "bartowski/Qwen4-35B-A3B-GGUF"
+    revision: "main"
+    filename: "Qwen4-35B-A3B-IQ4_XS.gguf"
+    expected_size_gb: 32.3
+    sha256: null
+    extra_args: []
+
+  base_q4_k_m:
+    repo_id: "bartowski/Qwen4-35B-A3B-GGUF"
+    revision: "main"
+    filename: "Qwen4-35B-A3B-Q4_K_M.gguf"
+    expected_size_gb: 37.4
+    sha256: null
+    extra_args: []

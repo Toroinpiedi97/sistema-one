@@ -9,7 +9,7 @@ from typing import Any
 
 import httpx
 
-from app.config import BackendKind, RouterConfig, System1Config, System1Engine, TierConfig
+from app.config import BackendKind, RouterConfig, RoutingMode, System1Config, System1Engine, TierConfig
 from app.schemas import TierName
 
 logger = logging.getLogger("sysrouter.residency")
@@ -154,19 +154,35 @@ class ResidencyManager:
         return False
 
     async def health_check(self, cfg: RouterConfig) -> dict[str, Any]:
-        """Verifica lo stato di Ollama e dei tier configurati senza bloccare lo streaming."""
-        ollama_base = cfg.residency.ollama_url.removesuffix("/v1").rstrip("/")
-        ollama_ok = False
+        """Verifica lo stato dei backend configurati senza interrogare Ollama se non è in uso."""
+        uses_ollama = any(tc.backend == BackendKind.OLLAMA for tc in cfg.tiers.values()) or (
+            cfg.system1.enabled and cfg.system1.engine == System1Engine.OLLAMA_LOGPROBS
+        )
+        ollama_ok: bool | None = None
         loaded_models: list[str] = []
-        try:
-            ps = await self._client.get(f"{ollama_base}/api/ps", timeout=2.0)
-            if ps.status_code == 200:
-                ollama_ok = True
-                loaded_models = [m.get("name", "") for m in ps.json().get("models", [])]
-        except Exception:
-            pass
+        if uses_ollama:
+            ollama_base = cfg.residency.ollama_url.removesuffix("/v1").rstrip("/")
+            ollama_ok = False
+            try:
+                ps = await self._client.get(f"{ollama_base}/api/ps", timeout=2.0)
+                if ps.status_code == 200:
+                    ollama_ok = True
+                    loaded_models = [m.get("name", "") for m in ps.json().get("models", [])]
+            except Exception:
+                pass
 
-        return {
+        llama_cpp_health: dict[str, Any] = {}
+        for t, tc in cfg.tiers.items():
+            if tc.backend == BackendKind.LLAMA_CPP:
+                base = tc.base_url.removesuffix("/v1").rstrip("/")
+                try:
+                    resp = await self._client.get(f"{base}/health", timeout=2.0)
+                    llama_cpp_health[t.value] = {"reachable": resp.status_code == 200, "status_code": resp.status_code}
+                except Exception:
+                    llama_cpp_health[t.value] = {"reachable": False, "status_code": None}
+
+        result: dict[str, Any] = {
+            "routing_mode": cfg.routing_mode.value,
             "ollama_reachable": ollama_ok,
             "ollama_loaded_models": loaded_models,
             "resident_tier": self._resident_tier.value if self._resident_tier else None,
@@ -180,6 +196,9 @@ class ResidencyManager:
                 for t, tc in cfg.tiers.items()
             },
         }
+        if llama_cpp_health:
+            result["llama_cpp"] = llama_cpp_health
+        return result
 
     @asynccontextmanager
     async def acquire_tier(
@@ -191,12 +210,14 @@ class ResidencyManager:
     ) -> AsyncIterator[bool]:
         """
         Context manager tier-aware:
-        - Se il tier target è remoto (is_local=False, es. API cloud/OpenRouter), NON tocca la VRAM
-          e lascia il worker locale caldo e concorrente (yield False immediato).
-        - Se il tier target è locale: concorrenza libera sullo stesso tier, cambio tier serializzato
-          con eviction bidirezionale.
-        Restituisce True se è avvenuto un cambio di residenza VRAM.
+        - In modalità `unified` (modello singolo) o su tier remoto (`is_local=False`): bypass immediato senza eviction.
+        - In modalità `dual_tier` locale: concorrenza libera sullo stesso tier, cambio tier serializzato con eviction.
         """
+        if cfg.routing_mode == RoutingMode.UNIFIED:
+            self._resident_tier = TierName.WORKER_FAST
+            yield False
+            return
+
         target_cfg = cfg.tiers.get(target)
         if target_cfg is not None and not target_cfg.is_local:
             yield False

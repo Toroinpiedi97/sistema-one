@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""
+Download verificato (spazio disco + SHA256 esplicito) di modelli GGUF da preset YAML.
+
+Uso:
+  python3 scripts/setup_model.py --preset profiles/models/qwen4_35b_a3b.yaml --variant iq4_xs
+  python3 scripts/setup_model.py --variant q4_k_m --verify-only
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import httpx
+import yaml
+
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_PRESET = _REPO_ROOT / "profiles/models/qwen4_35b_a3b.yaml"
+
+
+def load_preset(preset_path: Path) -> dict[str, Any]:
+    raw = yaml.safe_load(preset_path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict) or "variants" not in raw:
+        raise ValueError(f"Preset non valido: {preset_path}")
+    return raw
+
+
+def resolve_variant(preset: dict[str, Any], variant_name: str | None) -> tuple[str, dict[str, Any]]:
+    chosen = variant_name or str(preset.get("default_variant") or "")
+    variants = preset["variants"]
+    if chosen not in variants:
+        avail = ", ".join(variants.keys())
+        raise ValueError(f"Variante '{chosen}' non trovata. Disponibili: {avail}")
+    return chosen, dict(variants[chosen])
+
+
+def check_disk_space(target_dir: Path, required_gb: float, margin_gb: float = 5.0) -> tuple[bool, float]:
+    check_path = target_dir
+    while not check_path.exists() and check_path.parent != check_path:
+        check_path = check_path.parent
+    usage = shutil.disk_usage(check_path)
+    free_gb = usage.free / (1000 ** 3)
+    needed_gb = required_gb + margin_gb
+    return free_gb >= needed_gb, round(free_gb, 2)
+
+
+def compute_sha256(file_path: Path, chunk_size: int = 8 * 1024 * 1024) -> str:
+    h = hashlib.sha256()
+    with file_path.open("rb") as f:
+        while True:
+            chunk = f.read(chunk_size)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
+def fetch_hf_expected_sha256(repo_id: str, revision: str, filename: str, timeout_s: float = 15.0) -> str | None:
+    """Interroga l'API metadati di HuggingFace per ottenere l'lfs.oid (SHA256) della revisione."""
+    url = f"https://huggingface.co/api/models/{repo_id}/revision/{revision}"
+    try:
+        resp = httpx.get(url, params={"blobs": "true"}, timeout=timeout_s, follow_redirects=True)
+        if resp.status_code != 200:
+            return None
+        data = resp.json()
+        for sibling in data.get("siblings", []):
+            if sibling.get("rfilename") == filename:
+                lfs = sibling.get("lfs") or {}
+                oid = lfs.get("oid") or sibling.get("oid")
+                if isinstance(oid, str) and len(oid) == 64:
+                    return oid.lower()
+    except Exception:
+        return None
+    return None
+
+
+def find_hf_cli() -> list[str]:
+    for binary in ("hf", "huggingface-cli"):
+        found = shutil.which(binary)
+        if found:
+            return [found, "download"]
+    raise RuntimeError(
+        "CLI HuggingFace (`hf` o `huggingface-cli`) non trovato. "
+        "Installa con: pip install -U 'huggingface-hub>=1.0.0'"
+    )
+
+
+def download_and_verify(
+    preset_path: Path,
+    variant_name: str | None = None,
+    *,
+    models_dir_override: Path | None = None,
+    verify_only: bool = False,
+    skip_sha256: bool = False,
+    include_vision: bool = False,
+) -> Path:
+    preset = load_preset(preset_path)
+    chosen, var = resolve_variant(preset, variant_name)
+
+    models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
+    models_dir.mkdir(parents=True, exist_ok=True)
+    target_file = models_dir / str(var["filename"])
+
+    expected_size_gb = float(var.get("expected_size_gb", 0.0))
+    margin_gb = float(preset.get("preflight", {}).get("min_disk_margin_gb", 5.0))
+
+    if not verify_only and not target_file.exists():
+        ok_disk, free_gb = check_disk_space(models_dir, expected_size_gb, margin_gb)
+        if not ok_disk:
+            raise RuntimeError(
+                f"Spazio disco insufficiente su {models_dir}: liberi {free_gb:.1f} GB, "
+                f"servono almeno {expected_size_gb + margin_gb:.1f} GB "
+                f"({expected_size_gb:.1f} GB file + {margin_gb:.1f} GB margine)."
+            )
+
+        cmd = [
+            *find_hf_cli(),
+            str(var["repo_id"]),
+            str(var["filename"]),
+            "--revision",
+            str(var.get("revision", "main")),
+            "--local-dir",
+            str(models_dir),
+        ]
+        if not include_vision:
+            cmd.extend(["--exclude", "*mmproj*"])
+
+        print(f"[{chosen}] Avvio download: {' '.join(cmd)}")
+        proc = subprocess.run(cmd, check=False)
+        if proc.returncode != 0:
+            raise RuntimeError(f"Download fallito (exit code {proc.returncode})")
+
+    if not target_file.exists():
+        raise FileNotFoundError(f"File GGUF non trovato dopo il download: {target_file}")
+
+    if not skip_sha256:
+        expected_sha = (var.get("sha256") or "").strip().lower() or None
+        if not expected_sha:
+            expected_sha = fetch_hf_expected_sha256(
+                str(var["repo_id"]),
+                str(var.get("revision", "main")),
+                str(var["filename"]),
+            )
+        actual_sha = compute_sha256(target_file)
+        print(f"[{chosen}] SHA256 locale  : {actual_sha}")
+        if expected_sha:
+            print(f"[{chosen}] SHA256 atteso  : {expected_sha}")
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"SHA256 MISMATCH per {target_file.name}: atteso {expected_sha}, ottenuto {actual_sha}. "
+                    "File potenzialmente corrotto o incompleto."
+                )
+            print(f"[{chosen}] Verifica SHA256 OK.")
+        else:
+            print(
+                f"[{chosen}] ATTENZIONE: SHA256 atteso non disponibile (preset senza sha256 e API HF non raggiungibile). "
+                "Copia l'hash locale nel preset per pinnarlo."
+            )
+
+    return target_file
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Scarica e verifica modelli GGUF da preset Sistema One")
+    parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
+    parser.add_argument("--variant", type=str, default=None, help="Variante nel preset (es. iq4_xs, q4_k_m, base_iq4_xs)")
+    parser.add_argument("--models-dir", type=Path, default=None, help="Directory di destinazione override")
+    parser.add_argument("--verify-only", action="store_true", help="Non scarica: verifica solo il file già presente")
+    parser.add_argument("--skip-sha256", action="store_true", help="Salta verifica SHA256 (sconsigliato)")
+    parser.add_argument("--vision", action="store_true", help="Non escludere file mmproj")
+    args = parser.parse_args()
+
+    try:
+        path = download_and_verify(
+            args.preset,
+            args.variant,
+            models_dir_override=args.models_dir,
+            verify_only=args.verify_only,
+            skip_sha256=args.skip_sha256,
+            include_vision=args.vision,
+        )
+        print(f"Modello pronto: {path}")
+    except Exception as exc:
+        print(f"ERRORE: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

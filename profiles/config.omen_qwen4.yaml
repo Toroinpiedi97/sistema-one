@@ -1,0 +1,73 @@
+# Profilo Sistema One — Unified Single-Model su llama.cpp (HP Omen Max AI)
+# Usa solo worker_fast puntato a llama-server locale (127.0.0.1:8081/v1).
+# Nessun swap VRAM, nessun consulto, pruning/Laya spenti di default per massima prefix-cache safety su Gated DeltaNet.
+
+host: "127.0.0.1"
+port: 4000
+routing_mode: "unified"
+virtual_model_name: "sysrouter/auto"
+shadow_mode: false
+sqlite_path: "sysrouter_telemetry.db"
+store_probe_for_training: true
+
+system1:
+  enabled: false
+  engine: "laya"
+  laya_device: "cpu"
+  laya_cpu_threads: 4
+
+tool_trimming:
+  # Filtro statico di sessione (cache-safe su GDN); disattivalo se preferisci passthrough totale
+  enabled: true
+  cache_safe_session_lock: true
+  allow_drop_on_short_turns: 0
+
+output_budget:
+  enabled: false
+
+optimizer:
+  enabled: true
+  auto_optimize_on_start: false
+  state_file: ".runtime/ai_focus_state.json"
+  default_action: "throttle"
+  min_free_vram_mb: 9500
+  min_free_ram_mb: 10000
+  boost_llm_priority: true
+
+residency:
+  evict_worker_on_architect: false
+  evict_worker_on_consult: false
+
+session:
+  max_sessions: 128
+  ttl_s: 7200.0
+  failure_threshold: 2
+  clean_turns_to_demote: 3
+  error_patterns:
+    - "Traceback \\(most recent call last\\)"
+    - "(?m)^FAILED\\s+"
+    - "AssertionError:"
+    - "SyntaxError:"
+    - "TypeError:"
+    - "error TS\\d+:"
+    - "Exit code: [1-9]\\d*"
+
+consult:
+  enabled: false
+
+pruning:
+  # OFF su Gated DeltaNet: potare il passato invalida la cache ricorrente
+  enabled: false
+
+architect_keywords: []
+
+tiers:
+  worker_fast:
+    backend: "llama_cpp"
+    base_url: "${LLAMA_SERVER_URL:-http://127.0.0.1:8081/v1}"
+    model: "${LLAMA_MODEL_NAME:-qwen4-35b-a3b}"
+    api_key: "${LLAMA_API_KEY:-local}"
+    timeout_s: 300.0
+    is_local: true
+    # "none" di default finché il payload thinking non è validato su llama.cpp#33743
+    thinking_param_mode: "none"

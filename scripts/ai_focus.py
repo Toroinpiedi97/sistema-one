@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,13 @@ if str(_REPO_ROOT) not in sys.path:
 
 from app.config import ConfigManager, OptimizerAction
 from app.system.optimizer import ResourceOptimizer
+
+
+def _auth_headers(explicit_token: str | None) -> dict[str, str]:
+    token = (explicit_token or os.getenv("SYSROUTER_ADMIN_TOKEN", "")).strip()
+    if not token:
+        return {}
+    return {"Authorization": f"Bearer {token}"}
 
 
 def _print_status(data: dict) -> None:
@@ -71,6 +79,7 @@ def _print_status(data: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="AI Focus Mode — Ottimizzatore GPU/CPU/RAM per Sistema One")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
+    parser.add_argument("--token", type=str, default=None, help="Bearer token admin (default: $SYSROUTER_ADMIN_TOKEN)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("status", help="Mostra uso live di VRAM, RAM, CPU e processi pesanti")
@@ -81,14 +90,14 @@ def main() -> None:
     p_opt.add_argument("--no-boost", action="store_true", help="Non alzare priorità ai motori LLM")
     p_opt.add_argument("--server", type=str, default=None, help="Delega al server Sistema One (es. http://127.0.0.1:4000)")
 
-    p_res = sub.add_parser("restore", help="Ripristina i processi sospesi/throttled sul server Sistema One")
-    p_res.add_argument("--server", type=str, default="http://127.0.0.1:4000")
+    p_res = sub.add_parser("restore", help="Ripristina i processi sospesi/throttled (da disco o da server)")
+    p_res.add_argument("--server", type=str, default=None, help="Delega al server Sistema One (altrimenti ripristina da disco)")
 
     args = parser.parse_args()
     cfg = ConfigManager(args.config).current.optimizer
 
     if args.cmd == "status":
-        opt = ResourceOptimizer()
+        opt = ResourceOptimizer(state_path=cfg.state_file)
         _print_status(opt.scan_resources(cfg))
         return
 
@@ -97,15 +106,20 @@ def main() -> None:
         if args.server:
             import httpx
 
-            params = {"dry_run": str(dry_run).lower(), "boost_llms": str(not args.no_boost).lower()}
+            body: dict[str, object] = {"dry_run": dry_run, "boost_llms": not args.no_boost}
             if args.mode:
-                params["mode"] = args.mode
-            resp = httpx.post(f"{args.server.rstrip('/')}/v1/admin/optimize", params=params, timeout=15.0)
+                body["mode"] = args.mode
+            resp = httpx.post(
+                f"{args.server.rstrip('/')}/v1/admin/optimize",
+                json=body,
+                headers=_auth_headers(args.token),
+                timeout=15.0,
+            )
             resp.raise_for_status()
             print(json.dumps(resp.json(), indent=2, ensure_ascii=False))
             return
 
-        opt = ResourceOptimizer()
+        opt = ResourceOptimizer(state_path=cfg.state_file)
         action = OptimizerAction(args.mode) if args.mode else cfg.default_action
         res = opt.optimize(cfg, action=action, dry_run=dry_run, boost_llms=not args.no_boost)
         tag = "DRY-RUN (nessuna modifica applicata)" if dry_run else f"APPLICATO ({action.value})"
@@ -123,11 +137,20 @@ def main() -> None:
         return
 
     if args.cmd == "restore":
-        import httpx
+        if args.server:
+            import httpx
 
-        resp = httpx.post(f"{args.server.rstrip('/')}/v1/admin/optimize/restore", timeout=15.0)
-        resp.raise_for_status()
-        print(json.dumps(resp.json(), indent=2, ensure_ascii=False))
+            resp = httpx.post(
+                f"{args.server.rstrip('/')}/v1/admin/optimize/restore",
+                headers=_auth_headers(args.token),
+                timeout=15.0,
+            )
+            resp.raise_for_status()
+            print(json.dumps(resp.json(), indent=2, ensure_ascii=False))
+            return
+
+        opt = ResourceOptimizer(state_path=cfg.state_file)
+        print(json.dumps(opt.restore(), indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

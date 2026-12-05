@@ -8,10 +8,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from pydantic import BaseModel
 
 from app.backends.proxy import InferenceProxy, UpstreamStatusError
-from app.config import ConfigManager, OptimizerAction, System1Engine
+from app.config import ConfigManager, OptimizerAction, RoutingMode, System1Engine
 from app.router.consult import ArchitectConsultant
 from app.router.heuristics import evaluate_tier0
 from app.router.inspector import is_sidecar_request
@@ -26,6 +27,7 @@ from app.schemas import (
     estimate_conversation_tokens,
     estimate_tools_tokens,
 )
+from app.security import require_admin_auth
 from app.state.residency import ResidencyManager
 from app.state.session_store import SessionStore
 from app.storage.telemetry import TelemetryDB
@@ -42,7 +44,14 @@ sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
 tool_trimmer = CacheSafeToolTrimmer()
 telemetry = TelemetryDB(cfg_manager.current.sqlite_path)
-optimizer = ResourceOptimizer()
+optimizer = ResourceOptimizer(state_path=cfg_manager.current.optimizer.state_file)
+
+
+class OptimizeRequest(BaseModel):
+    dry_run: bool = True
+    mode: OptimizerAction | None = None
+    boost_llms: bool | None = None
+
 
 http_client: httpx.AsyncClient
 residency: ResidencyManager
@@ -175,8 +184,14 @@ async def chat_completions(
         if cfg.store_probe_for_training:
             probe_snippet = system1.build_probe(req)
 
+        # Modalità unified: sempre WORKER_FAST + DIRECT (nessun architect_moe, nessun consulto)
+        if cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers:
+            decision.executed_tier = TierName.WORKER_FAST
+            decision.mode = ExecutionMode.DIRECT
+            if decision.decided_tier == TierName.ARCHITECT_MOE:
+                decision.decided_tier = TierName.WORKER_FAST
         # Shadow mode: registra la decisione reale ma forza l'esecuzione su worker_fast (salvo override manuali)
-        if cfg.shadow_mode and decision.source != RoutingSource.MANUAL_OVERRIDE:
+        elif cfg.shadow_mode and decision.source != RoutingSource.MANUAL_OVERRIDE:
             decision.shadow_active = True
             decision.executed_tier = TierName.WORKER_FAST
             decision.mode = ExecutionMode.DIRECT
@@ -187,11 +202,7 @@ async def chat_completions(
             elif decision.source == RoutingSource.MANUAL_OVERRIDE and decision.executed_tier == TierName.WORKER_FAST:
                 sessions.set_sticky_tier(session_key, TierName.WORKER_FAST)
 
-        sessions.record_request_id(
-            session_key,
-            request_id,
-            consult_used=(decision.mode == ExecutionMode.CONSULT_THEN_WORKER and not decision.shadow_active),
-        )
+        sessions.record_request_id(session_key, request_id)
 
     logger.info(
         "REQ=%s | dec=%-13s exec=%-13s mode=%-19s cmp=%-12s tools=%-4s think=%-5s src=%-22s | %.1fms | %s",
@@ -207,6 +218,8 @@ async def chat_completions(
         decision.reason,
     )
 
+    consult_cb = (lambda ok: sessions.record_consult_outcome(session_key, ok)) if not sidecar else None
+
     try:
         return await proxy.execute(
             request_id=request_id,
@@ -217,6 +230,7 @@ async def chat_completions(
             prompt_tokens_est=prompt_tokens,
             had_input_error=obs_had_error,
             probe_snippet=probe_snippet,
+            on_consult_outcome=consult_cb,
         )
     except UpstreamStatusError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.body) from exc
@@ -224,7 +238,10 @@ async def chat_completions(
         raise HTTPException(status_code=503, detail=f"Backend non raggiungibile: {exc}") from exc
 
 
-@app.get("/v1/admin/calibration")
+admin_router = APIRouter(prefix="/v1/admin", dependencies=[Depends(require_admin_auth)])
+
+
+@admin_router.get("/calibration")
 async def get_calibration() -> dict[str, Any]:
     cfg = cfg_manager.current
     report = await telemetry.get_calibration_report(
@@ -239,7 +256,7 @@ async def get_calibration() -> dict[str, Any]:
     }
 
 
-@app.get("/v1/admin/export-training")
+@admin_router.get("/export-training")
 async def export_training(limit: int = Query(default=500, ge=1, le=5000)) -> dict[str, Any]:
     """Esporta campioni etichettati retroattivamente per calibrare soglie o addestrare Laya."""
     samples = await telemetry.export_labeled_samples(limit=limit)
@@ -249,7 +266,7 @@ async def export_training(limit: int = Query(default=500, ge=1, le=5000)) -> dic
     }
 
 
-@app.post("/v1/admin/reload")
+@admin_router.post("/reload")
 async def reload_config() -> dict[str, Any]:
     old_cfg, new_cfg = cfg_manager.reload()
     sessions.update_config(new_cfg.session)
@@ -275,6 +292,7 @@ async def reload_config() -> dict[str, Any]:
     return {
         "status": "reloaded",
         "config_path": str(cfg_manager.path),
+        "routing_mode": new_cfg.routing_mode.value,
         "shadow_mode": new_cfg.shadow_mode,
         "system1_engine": new_cfg.system1.engine.value,
         "system1_checkpoint": new_cfg.system1.laya_checkpoint_path,
@@ -282,32 +300,32 @@ async def reload_config() -> dict[str, Any]:
     }
 
 
-@app.get("/v1/admin/resources")
+@admin_router.get("/resources")
 async def get_resources(top_n: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
     """Snapshot live di VRAM GPU, RAM, CPU e processi che sottraggono risorse agli LLM."""
     return await asyncio.to_thread(optimizer.scan_resources, cfg_manager.current.optimizer, top_n)
 
 
-@app.post("/v1/admin/optimize")
-async def run_optimizer(
-    dry_run: bool = Query(default=True),
-    mode: OptimizerAction | None = Query(default=None),
-    boost_llms: bool | None = Query(default=None),
-) -> dict[str, Any]:
+@admin_router.post("/optimize")
+async def run_optimizer(body: OptimizeRequest | None = None) -> dict[str, Any]:
     """Attiva AI Focus Mode (default dry_run=true per anteprima sicura)."""
+    req_body = body or OptimizeRequest()
     cfg = cfg_manager.current.optimizer
     if not cfg.enabled:
         raise HTTPException(status_code=400, detail="Optimizer disabilitato in configurazione")
     return await asyncio.to_thread(
         optimizer.optimize,
         cfg,
-        action=mode,
-        dry_run=dry_run,
-        boost_llms=boost_llms,
+        action=req_body.mode,
+        dry_run=req_body.dry_run,
+        boost_llms=req_body.boost_llms,
     )
 
 
-@app.post("/v1/admin/optimize/restore")
+@admin_router.post("/optimize/restore")
 async def restore_optimizer() -> dict[str, Any]:
     """Ripristina tutti i processi sospesi o throttled da AI Focus Mode."""
     return await asyncio.to_thread(optimizer.restore)
+
+
+app.include_router(admin_router)

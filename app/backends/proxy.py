@@ -4,14 +4,14 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
 import httpx
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from app.config import RouterConfig, ThinkingParamMode, TierConfig
+from app.config import RouterConfig, RoutingMode, ThinkingParamMode, TierConfig
 from app.router.consult import ArchitectConsultant
 from app.router.pruner import MonotonicContextPruner
 from app.router.tool_trimmer import CacheSafeToolTrimmer
@@ -107,6 +107,10 @@ class InferenceProxy:
                 payload["reasoning_effort"] = "low"
             else:
                 payload["reasoning_effort"] = "high"
+        elif tier_cfg.thinking_param_mode == ThinkingParamMode.LLAMA_CHAT_TEMPLATE_KWARGS:
+            ctk = dict(payload.get("chat_template_kwargs") or {})
+            ctk["enable_thinking"] = bool(decision.thinking_enabled)
+            payload["chat_template_kwargs"] = ctk
 
     async def execute(
         self,
@@ -118,6 +122,7 @@ class InferenceProxy:
         prompt_tokens_est: int,
         had_input_error: bool,
         probe_snippet: str | None = None,
+        on_consult_outcome: Callable[[bool], None] | None = None,
     ) -> StreamingResponse | JSONResponse:
         # 1. Potatura monotona prefix-cache safe (livello deciso da Laya)
         messages, pruned_tokens = self._pruner.apply(
@@ -136,9 +141,10 @@ class InferenceProxy:
         )
         decision.saved_tool_tokens = saved_tool_tokens
 
-        # 3. Modalità Consulto (solo se non in shadow mode): breve giro su MoE -> iniezione su worker
+        # 3. Modalità Consulto (solo in dual_tier e non in shadow mode): breve giro su MoE -> iniezione su worker
         if (
-            decision.mode == ExecutionMode.CONSULT_THEN_WORKER
+            cfg.routing_mode == RoutingMode.DUAL_TIER
+            and decision.mode == ExecutionMode.CONSULT_THEN_WORKER
             and not decision.shadow_active
             and TierName.ARCHITECT_MOE in cfg.tiers
         ):
@@ -150,6 +156,8 @@ class InferenceProxy:
                     cfg.consult,
                 )
                 decision.consult_latency_ms = consult_ms
+            if on_consult_outcome is not None:
+                on_consult_outcome(bool(advice))
             if advice:
                 messages = self._consultant.inject_advice_into_last_turn(messages, advice)
 
@@ -163,8 +171,13 @@ class InferenceProxy:
             probe_snippet=probe_snippet,
         )
 
-        # 4. Esecuzione sul tier scelto con fallback automatico su 5xx / timeout / connect error
-        target_tier = decision.executed_tier
+        # 4. Esecuzione sul tier scelto (in unified sempre WORKER_FAST, nessun fallback su sé stesso)
+        target_tier = (
+            TierName.WORKER_FAST
+            if (cfg.routing_mode == RoutingMode.UNIFIED or decision.executed_tier not in cfg.tiers)
+            else decision.executed_tier
+        )
+        decision.executed_tier = target_tier
         try:
             return await self._dispatch_with_residency(
                 request_id, req, messages, trimmed_tools, target_tier, decision, cfg, fallback_used=False
@@ -172,7 +185,8 @@ class InferenceProxy:
         except (httpx.ConnectError, httpx.TimeoutException, httpx.RemoteProtocolError, UpstreamStatusError) as exc:
             is_retryable_status = not isinstance(exc, UpstreamStatusError) or exc.status_code >= 500
             if (
-                is_retryable_status
+                cfg.routing_mode == RoutingMode.DUAL_TIER
+                and is_retryable_status
                 and target_tier == TierName.ARCHITECT_MOE
                 and TierName.WORKER_FAST in cfg.tiers
             ):
@@ -196,7 +210,7 @@ class InferenceProxy:
         cfg: RouterConfig,
         fallback_used: bool,
     ) -> StreamingResponse | JSONResponse:
-        tier_cfg = cfg.tiers[tier]
+        tier_cfg = cfg.tiers.get(tier) or cfg.tiers[TierName.WORKER_FAST]
         payload = req.model_dump(exclude_none=True)
         payload["messages"] = messages
         payload["model"] = tier_cfg.effective_model

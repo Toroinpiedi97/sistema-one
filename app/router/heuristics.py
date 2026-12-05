@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 import time
 
-from app.config import OutputBudgetConfig, RouterConfig
+from app.config import OutputBudgetConfig, RouterConfig, RoutingMode
 from app.router.inspector import classify_message, is_sidecar_request
 from app.schemas import (
     ChatCompletionRequest,
@@ -43,6 +43,15 @@ def apply_output_budget(decision: RouteDecision, budget: OutputBudgetConfig) -> 
     return decision
 
 
+def _finalize(decision: RouteDecision, cfg: RouterConfig) -> RouteDecision:
+    if cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers:
+        decision.executed_tier = TierName.WORKER_FAST
+        decision.mode = ExecutionMode.DIRECT
+        if decision.decided_tier == TierName.ARCHITECT_MOE:
+            decision.decided_tier = TierName.WORKER_FAST
+    return apply_output_budget(decision, cfg.output_budget)
+
+
 def evaluate_tier0(
     req: ChatCompletionRequest,
     cfg: RouterConfig,
@@ -61,7 +70,7 @@ def evaluate_tier0(
             tool_profile=ToolProfile.NONE,
             pruning_level=PruningLevel.MINIMAL,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
 
     # 2. Alias modello esplicito selezionato dall'IDE
     m_low = req.model.lower()
@@ -74,7 +83,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=ToolProfile.FULL,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
     if m_low in ("sysrouter/fast", "fast", TierName.WORKER_FAST):
         dec = _make(
             TierName.WORKER_FAST,
@@ -84,7 +93,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.STANDARD,
             tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
 
     last_msg = req.messages[-1] if req.messages else {}
     last_kind = classify_message(last_msg)
@@ -101,7 +110,7 @@ def evaluate_tier0(
                 complexity=ComplexityClass.DEEP,
                 tool_profile=ToolProfile.FULL,
             )
-            return apply_output_budget(dec, cfg.output_budget)
+            return _finalize(dec, cfg)
         if _DIR_FAST.search(last_text):
             dec = _make(
                 TierName.WORKER_FAST,
@@ -111,12 +120,14 @@ def evaluate_tier0(
                 complexity=ComplexityClass.STANDARD,
                 tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
             )
-            return apply_output_budget(dec, cfg.output_budget)
+            return _finalize(dec, cfg)
 
     # 4. Circuit-Breaker: Consulto MoE prima, Full Architect sticky se il consulto non è bastato
     if obs.breaker_tripped:
         can_consult = (
-            cfg.consult.enabled
+            cfg.routing_mode == RoutingMode.DUAL_TIER
+            and TierName.ARCHITECT_MOE in cfg.tiers
+            and cfg.consult.enabled
             and obs.sticky_tier == TierName.WORKER_FAST
             and obs.total_consults < cfg.system1.max_consults_before_escalate
         )
@@ -132,7 +143,7 @@ def evaluate_tier0(
                 tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
                 pruning_level=PruningLevel.EPOCH_STANDARD,
             )
-            return apply_output_budget(dec, cfg.output_budget)
+            return _finalize(dec, cfg)
         dec = _make(
             TierName.ARCHITECT_MOE,
             RoutingSource.CIRCUIT_BREAKER_ESCALATE,
@@ -141,7 +152,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=ToolProfile.FULL,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
 
     # 5. Sessione già sticky su ARCHITECT_MOE (evita ping-pong tra turni)
     if obs.sticky_tier == TierName.ARCHITECT_MOE:
@@ -153,7 +164,7 @@ def evaluate_tier0(
             complexity=ComplexityClass.DEEP,
             tool_profile=obs.locked_tool_profile or ToolProfile.FULL,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
 
     # 6. Keyword architetturali valutate SOLO su veri turni HUMAN_USER
     if last_kind == TurnKind.HUMAN_USER:
@@ -168,7 +179,7 @@ def evaluate_tier0(
                     complexity=ComplexityClass.DEEP,
                     tool_profile=ToolProfile.FULL,
                 )
-                return apply_output_budget(dec, cfg.output_budget)
+                return _finalize(dec, cfg)
 
     # 7. Tool output pulito (sia role=tool sia Cline/Roo tool-in-user) -> resta sul worker senza interrogare S1
     if last_kind == TurnKind.TOOL_OUTPUT and obs.latest_error_sig is None:
@@ -181,7 +192,20 @@ def evaluate_tier0(
             tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
             pruning_level=PruningLevel.EPOCH_STANDARD,
         )
-        return apply_output_budget(dec, cfg.output_budget)
+        return _finalize(dec, cfg)
+
+    # In modalità unified senza System 1 attivo, risolve direttamente su worker_fast
+    if cfg.routing_mode == RoutingMode.UNIFIED and not cfg.system1.enabled:
+        dec = _make(
+            TierName.WORKER_FAST,
+            RoutingSource.HEURISTIC_FASTPATH,
+            "Unified single-model direct",
+            t0,
+            complexity=ComplexityClass.STANDARD,
+            tool_profile=obs.locked_tool_profile or ToolProfile.CORE,
+            pruning_level=PruningLevel.MINIMAL,
+        )
+        return _finalize(dec, cfg)
 
     # Turno umano ambiguo su sessione worker: lascia decidere System 1 (Laya multi-testa su CPU)
     return None
