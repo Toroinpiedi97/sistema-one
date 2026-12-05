@@ -18,6 +18,7 @@ import logging
 import os
 import platform
 import re
+import secrets
 import shlex
 import shutil
 import signal
@@ -38,6 +39,13 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from app.config import ConfigManager, OptimizerAction
+from app.security import write_secret_file
+from app.system.gpu_controller import (
+    GpuController,
+    build_cuda_env,
+    detect_vram_hogs,
+    diagnose_gpu_health,
+)
 from app.system.optimizer import ResourceOptimizer
 from scripts.setup_model import DEFAULT_PRESET, load_preset, resolve_variant
 
@@ -46,6 +54,8 @@ LOGS_DIR = _REPO_ROOT / "logs"
 PID_FILE = RUNTIME_DIR / "engine.pid"
 LOCK_FILE = RUNTIME_DIR / "engine.lock"
 STOP_FILE = RUNTIME_DIR / "engine.stop"
+ADMIN_TOKEN_FILE = RUNTIME_DIR / "admin.token"
+GPU_STATE_FILE = RUNTIME_DIR / "gpu_state.json"
 
 
 class _WindowsJobObject:
@@ -388,6 +398,152 @@ def _run_preflight(
         raise RuntimeError("Preflight fallito (--strict-preflight): " + " | ".join(warnings))
 
 
+def _detect_sleep_jump(
+    prev_wall: float,
+    prev_mono: float,
+    now_wall: float,
+    now_mono: float,
+    threshold_s: float = 15.0,
+) -> float | None:
+    """Rileva sospensione/ibernazione confrontando il delta wall-clock contro il clock monotonico."""
+    drift = (now_wall - prev_wall) - (now_mono - prev_mono)
+    return round(drift, 1) if drift >= threshold_s else None
+
+
+def _check_battery_guard() -> tuple[bool, int | None]:
+    """Restituisce (on_battery, percent) in modo sicuro."""
+    try:
+        batt = psutil.sensors_battery()
+    except Exception:
+        return False, None
+    if batt is None:
+        return False, None
+    on_battery = batt.power_plugged is False
+    pct = int(round(batt.percent)) if getattr(batt, "percent", None) is not None else None
+    return on_battery, pct
+
+
+def _query_idle_seconds(router_url: str | None, llama_url: str, direct: bool) -> tuple[float | None, int]:
+    """Interroga /health del router (o /slots di llama-server in --direct) per leggere inattività e stream attivi."""
+    try:
+        if not direct and router_url:
+            resp = httpx.get(f"{router_url.rstrip('/')}/health", timeout=2.0)
+            if resp.status_code == 200:
+                data = resp.json()
+                idle_s = data.get("idle_seconds")
+                active = int(data.get("active_local_streams", 0) or 0)
+                return (float(idle_s) if idle_s is not None else None), active
+        else:
+            resp = httpx.get(f"{llama_url.rstrip('/')}/slots", timeout=2.0)
+            if resp.status_code == 200:
+                slots = resp.json()
+                if isinstance(slots, list):
+                    busy = sum(1 for s in slots if isinstance(s, dict) and s.get("is_processing"))
+                    return None, busy
+    except Exception:
+        pass
+    return None, 0
+
+
+def _terminate_process_tree(proc: psutil.Process, timeout_s: float = 8.0) -> None:
+    """Termina ricorsivamente tutti i figli prima del padre con fallback kill sui sopravvissuti."""
+    try:
+        children = proc.children(recursive=True)
+    except (psutil.NoSuchProcess, psutil.AccessDenied):
+        children = []
+
+    targets = [*children, proc]
+    for p in targets:
+        try:
+            p.terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    _, alive = psutil.wait_procs(targets, timeout=timeout_s)
+    for p in alive:
+        try:
+            p.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    if alive:
+        psutil.wait_procs(alive, timeout=3.0)
+
+
+def _strip_overridden_args(raw_args: list[str], candidate_args: list[str]) -> list[str]:
+    override_keys = {str(tok).split("=", 1)[0] for tok in candidate_args if str(tok).startswith("-")}
+    out: list[str] = []
+    i = 0
+    while i < len(raw_args):
+        tok = str(raw_args[i])
+        key = tok.split("=", 1)[0]
+        if tok.startswith("-") and key in override_keys:
+            if "=" not in tok and i + 1 < len(raw_args) and not str(raw_args[i + 1]).startswith("-"):
+                i += 2
+            else:
+                i += 1
+            continue
+        out.append(tok)
+        i += 1
+    return out
+
+
+def _build_tune_candidate_cmd(
+    preset: dict[str, Any],
+    variant_name: str | None,
+    candidate_args: list[str],
+    *,
+    llama_bin: str | None = None,
+    models_dir_override: Path | None = None,
+) -> tuple[list[str], Path, str]:
+    cand_strs = [str(a) for a in candidate_args]
+    # Guardrail #33673: vieta rigorosamente --spec-draft-n-max >= 2
+    for idx, tok in enumerate(cand_strs):
+        if tok.startswith("--spec-draft-n-max="):
+            if int(tok.split("=", 1)[1]) >= 2:
+                raise ValueError("Guardrail #33673: --spec-draft-n-max >= 2 vietato su qwen4exp!")
+        elif tok == "--spec-draft-n-max" and idx + 1 < len(cand_strs):
+            if int(cand_strs[idx + 1]) >= 2:
+                raise ValueError("Guardrail #33673: --spec-draft-n-max >= 2 vietato su qwen4exp!")
+
+    chosen, var = resolve_variant(preset, variant_name)
+    models_dir = models_dir_override or (_REPO_ROOT / str(preset.get("models_dir", "models/gguf")))
+    model_path = models_dir / str(var["filename"])
+
+    binary = llama_bin or os.getenv("LLAMA_SERVER_BIN") or shutil.which("llama-server") or "llama-server"
+    host = str(preset.get("llama_host", "127.0.0.1"))
+    port = int(preset.get("llama_port", 8081))
+
+    base_merged = [str(a) for a in preset.get("base_args", [])] + [str(a) for a in var.get("extra_args", [])]
+    filtered_base = _strip_overridden_args(base_merged, cand_strs)
+
+    cmd = [binary, "-m", str(model_path), "--host", host, "--port", str(port), *filtered_base, *cand_strs]
+    return cmd, model_path, chosen
+
+
+def _rank_tune_results(
+    results: list[dict[str, Any]],
+    min_free_ram_gib: float = 3.2,
+    min_free_vram_gib: float = 1.0,
+) -> list[dict[str, Any]]:
+    """Scarta candidati falliti o sotto soglia RAM/VRAM e ordina per decode tok/s decrescente."""
+    valid: list[dict[str, Any]] = []
+    for item in results:
+        if not item.get("ok"):
+            continue
+        tps = item.get("decode_tps")
+        if not tps or tps <= 0:
+            continue
+        if float(item.get("min_ram_free_gib", 0.0)) < min_free_ram_gib:
+            continue
+        vram_free = item.get("min_vram_free_gib")
+        if vram_free is not None and float(vram_free) < min_free_vram_gib:
+            continue
+        valid.append(item)
+
+    valid.sort(key=lambda r: (-float(r["decode_tps"]), float(r.get("ttft_cached_s") or 9999.0)))
+    return valid
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
     llama_cmd, model_path, chosen_variant = build_llama_command(
@@ -410,7 +566,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     _acquire_lock()
 
     optimizer = ResourceOptimizer(state_path=router_cfg.optimizer.state_file)
+    gpu_ctrl = GpuController()
     focus_active = False
+    gpu_profile_applied = False
+    admin_token_created = False
     job = _WindowsJobObject()
     llama_proc: subprocess.Popen[Any] | None = None
     router_proc: subprocess.Popen[Any] | None = None
@@ -429,6 +588,12 @@ def cmd_run(args: argparse.Namespace) -> int:
     try:
         if STOP_FILE.exists():
             STOP_FILE.unlink()
+
+        # Segreti effimeri di sessione (mai esposti nella command line)
+        llama_api_key = os.getenv("LLAMA_API_KEY", "").strip() or secrets.token_urlsafe(24)
+        if not os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip() and not ADMIN_TOKEN_FILE.exists():
+            write_secret_file(ADMIN_TOKEN_FILE, secrets.token_urlsafe(32))
+            admin_token_created = True
 
         if args.focus and router_cfg.optimizer.enabled:
             focus_action = OptimizerAction(args.focus_mode) if args.focus_mode else None
@@ -449,20 +614,37 @@ def cmd_run(args: argparse.Namespace) -> int:
             strict_preflight=getattr(args, "strict_preflight", False),
         )
 
+        # Ispezione VRAM esterna + applicazione profilo GPU opt-in (mai overclock)
+        pre_snap = gpu_ctrl.snapshot()
+        vram_hogs = detect_vram_hogs(pre_snap, exclude_pids={os.getpid()})
+        if vram_hogs:
+            hog_str = ", ".join(f"{h['name']}({h['vram_mb']}MB)" for h in vram_hogs[:3])
+            print(f"[GPU] Processi con VRAM allocata prima dell'avvio: {hog_str}")
+
+        gpu_profile = str(getattr(args, "gpu_profile", "stock") or "stock")
+        gpu_res = gpu_ctrl.apply_profile(gpu_profile, state_path=GPU_STATE_FILE)
+        if gpu_res.get("applied"):
+            gpu_profile_applied = True
+            print(f"[GPU] Profilo '{gpu_profile}' applicato (power limit={gpu_res['target_power_limit_w']:.0f}W)")
+
         llama_host = str(preset.get("llama_host", "127.0.0.1"))
         llama_port = int(preset.get("llama_port", 8081))
         llama_health_url = f"http://{llama_host}:{llama_port}/health"
+        llama_url = f"http://{llama_host}:{llama_port}"
 
         llama_log_f = _open_rotated_log(LOGS_DIR / "llama-server.log")
+        llama_env = build_cuda_env(os.environ)
+        llama_env["LLAMA_API_KEY"] = llama_api_key
         popen_kwargs: dict[str, Any] = {
             "stdout": llama_log_f,
             "stderr": subprocess.STDOUT,
             "cwd": str(_REPO_ROOT),
+            "env": llama_env,
         }
         if platform.system().lower() != "windows":
             popen_kwargs["start_new_session"] = True
 
-        print(f"[Engine] Avvio llama-server ({chosen_variant}) su http://{llama_host}:{llama_port} ...")
+        print(f"[Engine] Avvio llama-server ({chosen_variant}) su {llama_url} ...")
         llama_proc = subprocess.Popen(llama_cmd, **popen_kwargs)
         job.assign(llama_proc.pid)
 
@@ -473,12 +655,13 @@ def cmd_run(args: argparse.Namespace) -> int:
             )
         print(f"[Engine] llama-server PRONTO (PID {llama_proc.pid}).")
 
-        router_health_url: str | None = None
         if not args.direct:
             router_log_f = _open_rotated_log(LOGS_DIR / "router.log")
             router_env = os.environ.copy()
             router_env["SYSROUTER_CONFIG"] = str(router_cfg_path)
-            router_env["LLAMA_SERVER_URL"] = f"http://{llama_host}:{llama_port}/v1"
+            router_env["LLAMA_SERVER_URL"] = f"{llama_url}/v1"
+            router_env["LLAMA_API_KEY"] = llama_api_key
+            router_env["SYSROUTER_ADMIN_TOKEN_FILE"] = str(ADMIN_TOKEN_FILE)
             router_cmd = [
                 sys.executable,
                 "-m",
@@ -509,6 +692,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 )
             print(f"[Engine] Router Sistema One PRONTO (PID {router_proc.pid}).")
 
+        router_url = f"http://{router_cfg.host}:{router_cfg.port}" if not args.direct else None
         state = {
             "supervisor_pid": os.getpid(),
             "supervisor_create_time": _safe_create_time(os.getpid()),
@@ -520,14 +704,29 @@ def cmd_run(args: argparse.Namespace) -> int:
             "focus": bool(focus_active),
             "preset": str(args.preset),
             "variant": chosen_variant,
-            "llama_url": f"http://{llama_host}:{llama_port}",
-            "router_url": f"http://{router_cfg.host}:{router_cfg.port}" if not args.direct else None,
+            "llama_url": llama_url,
+            "router_url": router_url,
             "ai_focus_state_file": router_cfg.optimizer.state_file,
+            "gpu_state_file": str(GPU_STATE_FILE),
+            "admin_token_file": str(ADMIN_TOKEN_FILE) if admin_token_created else None,
         }
         _write_json_atomic(PID_FILE, state)
 
-        endpoint = state["router_url"] or state["llama_url"]
+        endpoint = router_url or llama_url
         print(f"[Engine] OPERATIVO -> {endpoint}/v1  (Ctrl+C o `engine.py down` per spegnere)")
+
+        max_restarts = max(0, int(getattr(args, "max_restarts", 2)))
+        idle_timeout_min = float(getattr(args, "idle_timeout", 0.0) or 0.0)
+        stop_on_battery = bool(getattr(args, "stop_on_battery", False))
+
+        last_wall = time.time()
+        last_mono = time.monotonic()
+        last_health_check = time.monotonic()
+        last_guard_check = time.monotonic()
+        direct_last_busy = time.monotonic()
+        health_fail_streak = 0
+        restarts_used = 0
+        battery_warned = False
 
         while not stopping:
             if STOP_FILE.exists():
@@ -545,13 +744,95 @@ def cmd_run(args: argparse.Namespace) -> int:
                     file=sys.stderr,
                 )
                 return 1
+
+            now_wall = time.time()
+            now_mono = time.monotonic()
+            sleep_jump = _detect_sleep_jump(last_wall, last_mono, now_wall, now_mono)
+            last_wall, last_mono = now_wall, now_mono
+            if sleep_jump is not None:
+                print(f"[Watchdog] Rilevato risveglio da sleep (+{sleep_jump}s): controllo /health...", file=sys.stderr)
+                last_health_check = 0.0
+
+            # Watchdog anti-hang su /health (ogni 20s)
+            if now_mono - last_health_check >= 20.0:
+                last_health_check = now_mono
+                ok_health = False
+                try:
+                    ok_health = httpx.get(llama_health_url, timeout=2.5).status_code == 200
+                except Exception:
+                    ok_health = False
+                if ok_health:
+                    health_fail_streak = 0
+                else:
+                    health_fail_streak += 1
+                    print(f"[Watchdog] /health fallito ({health_fail_streak}/3)", file=sys.stderr)
+                    if health_fail_streak >= 3:
+                        if restarts_used >= max_restarts:
+                            print("[Watchdog] Raggiunto max-restarts per hang llama-server: arresto.", file=sys.stderr)
+                            return 1
+                        restarts_used += 1
+                        print(f"[Watchdog] Riavvio llama-server ({restarts_used}/{max_restarts})...", file=sys.stderr)
+                        _stop_subprocess(llama_proc)
+                        time.sleep(3.0)
+                        llama_proc = subprocess.Popen(llama_cmd, **popen_kwargs)
+                        job.assign(llama_proc.pid)
+                        if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
+                            print("[Watchdog] Riavvio llama-server fallito.", file=sys.stderr)
+                            return 1
+                        health_fail_streak = 0
+                        state["llama_pid"] = llama_proc.pid
+                        state["llama_create_time"] = _safe_create_time(llama_proc.pid)
+                        _write_json_atomic(PID_FILE, state)
+
+            # Guardia GPU / RAM / Batteria / Idle auto-shutdown (ogni 15s)
+            if now_mono - last_guard_check >= 15.0:
+                last_guard_check = now_mono
+                gpu_snap = gpu_ctrl.snapshot()
+                for warn in diagnose_gpu_health(gpu_snap):
+                    print(f"[GPU GUARD] {warn}", file=sys.stderr)
+
+                free_ram_gib = psutil.virtual_memory().available / (1024 ** 3)
+                if free_ram_gib < 2.0:
+                    print(f"[RAM GUARD] RAM libera critica ({free_ram_gib:.2f} GiB)!", file=sys.stderr)
+
+                on_batt, batt_pct = _check_battery_guard()
+                if on_batt:
+                    if not battery_warned:
+                        pct_txt = f" ({batt_pct}%)" if batt_pct is not None else ""
+                        print(f"[BATTERY GUARD] Portatile su batteria{pct_txt}: prestazioni possibili ridotte.", file=sys.stderr)
+                        battery_warned = True
+                    if stop_on_battery:
+                        print("[Engine] --stop-on-battery attivo: spegnimento ordinato.")
+                        stopping = True
+                        break
+                else:
+                    battery_warned = False
+
+                if idle_timeout_min > 0:
+                    idle_s, active_streams = _query_idle_seconds(router_url, llama_url, args.direct)
+                    if idle_s is None:
+                        if active_streams > 0:
+                            direct_last_busy = time.monotonic()
+                        idle_s = time.monotonic() - direct_last_busy
+                    if active_streams == 0 and idle_s >= idle_timeout_min * 60.0:
+                        print(f"[Engine] Inattività >= {idle_timeout_min:.0f} min: auto-shutdown ordinato.")
+                        stopping = True
+                        break
+
             time.sleep(0.5)
 
         return 0
     finally:
         print("[Engine] Spegnimento ordinato...")
+        watched_vram_pids = {llama_proc.pid} if llama_proc is not None else set()
         _stop_subprocess(router_proc)
         _stop_subprocess(llama_proc)
+        if gpu_profile_applied or GPU_STATE_FILE.exists():
+            gpu_ctrl.restore_profile(GPU_STATE_FILE)
+        if watched_vram_pids:
+            released, rem_mb = gpu_ctrl.wait_vram_released(watched_vram_pids, timeout_s=5.0)
+            if not released:
+                print(f"[GPU] Avviso: {rem_mb} MB VRAM risultano ancora allocati.", file=sys.stderr)
         if focus_active:
             rest = optimizer.restore()
             print(f"[AI Focus] Ripristinati {rest['restored_count']} processi.")
@@ -562,7 +843,10 @@ def cmd_run(args: argparse.Namespace) -> int:
                     f.close()
                 except Exception:
                     pass
-        for p in (PID_FILE, LOCK_FILE, STOP_FILE):
+        to_clean = [PID_FILE, LOCK_FILE, STOP_FILE]
+        if admin_token_created:
+            to_clean.append(ADMIN_TOKEN_FILE)
+        for p in to_clean:
             try:
                 if p.exists():
                     p.unlink()
@@ -589,6 +873,12 @@ def cmd_up(args: argparse.Namespace) -> int:
         str(args.preset),
         "--startup-timeout",
         str(args.startup_timeout),
+        "--gpu-profile",
+        str(getattr(args, "gpu_profile", "stock") or "stock"),
+        "--idle-timeout",
+        str(getattr(args, "idle_timeout", 0.0) or 0.0),
+        "--max-restarts",
+        str(getattr(args, "max_restarts", 2)),
     ]
     if args.variant:
         run_cmd.extend(["--variant", args.variant])
@@ -606,6 +896,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         run_cmd.append("--skip-preflight")
     if getattr(args, "strict_preflight", False):
         run_cmd.append("--strict-preflight")
+    if getattr(args, "stop_on_battery", False):
+        run_cmd.append("--stop-on-battery")
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     sup_log = _open_rotated_log(LOGS_DIR / "supervisor.log")
@@ -650,9 +942,19 @@ def cmd_up(args: argparse.Namespace) -> int:
 def cmd_down(_args: argparse.Namespace) -> int:
     state = _read_pid_state()
     state_file = ".runtime/ai_focus_state.json"
+    gpu_state_file = GPU_STATE_FILE
+    watched_pids: set[int] = set()
+    admin_tok_path: Path | None = None
 
     if state:
         state_file = str(state.get("ai_focus_state_file") or state_file)
+        if state.get("gpu_state_file"):
+            gpu_state_file = Path(str(state["gpu_state_file"]))
+        if state.get("admin_token_file"):
+            admin_tok_path = Path(str(state["admin_token_file"]))
+        if state.get("llama_pid"):
+            watched_pids.add(int(state["llama_pid"]))
+
         sup = _proc_matches(state.get("supervisor_pid"), state.get("supervisor_create_time"))
         if sup is not None:
             print(f"[Engine] Arresto ordinato supervisore PID {sup.pid}...")
@@ -661,29 +963,16 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 STOP_FILE.write_text("stop\n", encoding="utf-8")
                 sup.wait(timeout=12.0)
             except psutil.TimeoutExpired:
-                print("[Engine] Timeout stop ordinato, fallback terminazione diretta...", file=sys.stderr)
-                try:
-                    sup.terminate()
-                    sup.wait(timeout=8.0)
-                except psutil.TimeoutExpired:
-                    sup.kill()
-                    sup.wait(timeout=5.0)
-                except Exception:
-                    pass
+                print("[Engine] Timeout stop ordinato, fallback terminazione albero processi...", file=sys.stderr)
+                _terminate_process_tree(sup, timeout_s=8.0)
             except Exception:
                 pass
 
-        # Fallback: verifica che nessun figlio sia rimasto vivo (usando create_time guard)
+        # Fallback: pulizia ricorsiva di eventuali figli sopravvissuti (con create_time guard)
         for key_pid, key_ct in (("router_pid", "router_create_time"), ("llama_pid", "llama_create_time")):
             child = _proc_matches(state.get(key_pid), state.get(key_ct))
             if child is not None:
-                try:
-                    child.terminate()
-                    child.wait(timeout=8.0)
-                except psutil.TimeoutExpired:
-                    child.kill()
-                except Exception:
-                    pass
+                _terminate_process_tree(child, timeout_s=8.0)
 
         for p in (PID_FILE, LOCK_FILE, STOP_FILE):
             try:
@@ -698,6 +987,20 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 STOP_FILE.unlink()
             except Exception:
                 pass
+
+    if admin_tok_path and admin_tok_path.exists():
+        try:
+            admin_tok_path.unlink()
+        except Exception:
+            pass
+
+    gpu_ctrl = GpuController()
+    if gpu_state_file.exists():
+        gpu_ctrl.restore_profile(gpu_state_file)
+    if watched_pids:
+        released, rem_mb = gpu_ctrl.wait_vram_released(watched_pids, timeout_s=5.0)
+        if not released:
+            print(f"[GPU] Avviso: {rem_mb} MB VRAM risultano ancora allocati dai PID precedenti.", file=sys.stderr)
 
     # Ripristina sempre eventuali processi salvati su disco da AI Focus Mode (cross-processo / post-crash)
     opt = ResourceOptimizer(state_path=state_file)
@@ -734,12 +1037,18 @@ def cmd_status(args: argparse.Namespace) -> int:
             print(f"Router     : PID {state['router_pid']} -> {state['router_url']}")
 
     opt = ResourceOptimizer()
-    snap = opt.scan_resources(ConfigManager(_REPO_ROOT / str(preset.get("router_config", "config.yaml"))).current.optimizer, top_n=1)
-    gpu = snap["gpu"]
-    ram = snap["system"]
-    if gpu["available"]:
-        print(f"GPU        : {gpu['name']} | VRAM libera {gpu['vram_free_mb']}/{gpu['vram_total_mb']} MB")
-    print(f"RAM        : libera {ram['ram_free_mb']:.0f}/{ram['ram_total_mb']:.0f} MB")
+    gpu_snap = opt._query_nvidia_smi()
+    vm = psutil.virtual_memory()
+    if gpu_snap.available:
+        print(
+            f"GPU        : {gpu_snap.name} | VRAM libera {gpu_snap.vram_free_mb}/{gpu_snap.vram_total_mb} MB | "
+            f"{gpu_snap.pstate} | {gpu_snap.temp_c}°C | {gpu_snap.power_draw_w:.1f}/{gpu_snap.power_limit_w:.0f}W | "
+            f"Clk {gpu_snap.clock_graphics_mhz}/{gpu_snap.clock_mem_mhz} MHz | "
+            f"PCIe Gen{gpu_snap.pcie_gen} x{gpu_snap.pcie_width}"
+        )
+        for warn in diagnose_gpu_health(gpu_snap):
+            print(f"GPU Guard  : [AVVISO] {warn}")
+    print(f"RAM        : libera {vm.available / (1024 ** 2):.0f}/{vm.total / (1024 ** 2):.0f} MB")
     return 0
 
 
@@ -912,6 +1221,152 @@ def cmd_bench(args: argparse.Namespace) -> int:
     return 2
 
 
+def cmd_tune(args: argparse.Namespace) -> int:
+    """Mini auto-tuner offline su tune_grid: misura tok/s e RAM/VRAM senza riscrivere il preset."""
+    preset = load_preset(args.preset)
+    tune_grid = preset.get("tune_grid") or {}
+    if not tune_grid:
+        raise RuntimeError(f"Nessuna sezione `tune_grid` trovata in {args.preset}")
+
+    llama_host = str(preset.get("llama_host", "127.0.0.1"))
+    llama_port = int(preset.get("llama_port", 8081))
+    if not _is_port_free(llama_host, llama_port):
+        raise RuntimeError(f"Porta {llama_host}:{llama_port} occupata: esegui `down` prima di `tune`.")
+
+    llama_health_url = f"http://{llama_host}:{llama_port}/health"
+    chat_url = f"http://{llama_host}:{llama_port}/v1/chat/completions"
+    base_block = "def compute_sum(items: list[int]) -> int:\n    return sum(x for x in items if x > 0)\n" * 160
+    runs = max(2, int(args.runs))
+
+    opt = ResourceOptimizer()
+    all_results: list[dict[str, Any]] = []
+
+    print(f"=== Sistema One Auto-Tuner ({len(tune_grid)} configurazioni, {runs} run su 4kt ciascuna) ===")
+    for name, raw_cand in tune_grid.items():
+        cand_args = [str(a) for a in (raw_cand or [])]
+        cmd, model_path, _chosen = _build_tune_candidate_cmd(
+            preset,
+            args.variant,
+            cand_args,
+            llama_bin=args.llama_bin,
+            models_dir_override=args.models_dir,
+        )
+        if not model_path.exists():
+            raise RuntimeError(f"Modello GGUF non trovato: {model_path}")
+
+        print(f"\n[Tune:{name}] Avvio: {' '.join(cand_args)}")
+        llama_env = build_cuda_env(os.environ)
+        proc: subprocess.Popen[Any] | None = None
+        min_ram_gib = psutil.virtual_memory().available / (1024 ** 3)
+        min_vram_gib: float | None = None
+        tps_list: list[float] = []
+        cached_ttfts: list[float] = []
+        cache_ratios: list[float] = []
+        ok_cand = True
+        err_msg = ""
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                cwd=str(_REPO_ROOT),
+                env=llama_env,
+            )
+            if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=proc):
+                ok_cand = False
+                err_msg = "startup_timeout_or_exit"
+            else:
+                httpx.post(
+                    chat_url,
+                    json={
+                        "model": "qwen4-35b-a3b",
+                        "messages": [{"role": "user", "content": "OK"}],
+                        "max_tokens": 8,
+                        "temperature": 0.0,
+                    },
+                    timeout=120.0,
+                ).raise_for_status()
+
+                for r_idx in range(1, runs + 1):
+                    t0 = time.perf_counter()
+                    resp = httpx.post(
+                        chat_url,
+                        json={
+                            "model": "qwen4-35b-a3b",
+                            "messages": [{"role": "user", "content": f"Analizza:\n{base_block}\nTurno {r_idx}"}],
+                            "max_tokens": 64,
+                            "temperature": 0.0,
+                        },
+                        timeout=300.0,
+                    )
+                    resp.raise_for_status()
+                    elapsed = time.perf_counter() - t0
+                    timings = resp.json().get("timings") or {}
+                    pred_tps = float(timings.get("predicted_per_second", 0) or 0)
+                    prompt_ms = float(timings.get("prompt_ms", 0) or 0)
+                    prompt_n = float(timings.get("prompt_n", 0) or 0)
+                    cache_n = float(timings.get("cache_n", 0) or 0)
+                    if pred_tps > 0:
+                        tps_list.append(pred_tps)
+                    if r_idx > 1:
+                        cached_ttfts.append((prompt_ms / 1000.0) if prompt_ms > 0 else elapsed)
+                        if prompt_n + cache_n > 0:
+                            cache_ratios.append(cache_n / (prompt_n + cache_n))
+
+                    gpu = opt._query_nvidia_smi()
+                    if gpu.available:
+                        vf = gpu.vram_free_mb / 1024.0
+                        min_vram_gib = vf if min_vram_gib is None else min(min_vram_gib, vf)
+                    rf = psutil.virtual_memory().available / (1024 ** 3)
+                    min_ram_gib = min(min_ram_gib, rf)
+        except Exception as exc:
+            ok_cand = False
+            err_msg = str(exc)
+        finally:
+            _stop_subprocess(proc)
+
+        avg_tps = round(sum(tps_list) / len(tps_list), 2) if tps_list else 0.0
+        avg_ttft = round(sum(cached_ttfts) / len(cached_ttfts), 2) if cached_ttfts else 0.0
+        avg_cache = round(sum(cache_ratios) / len(cache_ratios) * 100.0, 1) if cache_ratios else 0.0
+        entry = {
+            "name": name,
+            "args": cand_args,
+            "ok": ok_cand,
+            "error": err_msg,
+            "decode_tps": avg_tps,
+            "ttft_cached_s": avg_ttft,
+            "cache_hit_pct": avg_cache,
+            "min_ram_free_gib": round(min_ram_gib, 2),
+            "min_vram_free_gib": round(min_vram_gib, 2) if min_vram_gib is not None else None,
+        }
+        all_results.append(entry)
+        print(
+            f"[Tune:{name}] ok={ok_cand} | TPS={avg_tps:.1f} | TTFT_cache={avg_ttft:.2f}s | "
+            f"RAM_min={entry['min_ram_free_gib']:.2f}GiB | VRAM_min={entry['min_vram_free_gib']}GiB"
+        )
+
+    ranked = _rank_tune_results(
+        all_results,
+        min_free_ram_gib=args.min_ram_gib,
+        min_free_vram_gib=args.min_vram_gib,
+    )
+    print("\n=== Classifica Finale `omen tune` ===")
+    if not ranked:
+        print("Nessun candidato ha superato i vincoli di RAM/VRAM libera!", file=sys.stderr)
+        return 2
+
+    for idx, r in enumerate(ranked, start=1):
+        print(
+            f"  #{idx} {r['name']:20s} | {r['decode_tps']:5.1f} tok/s | TTFT={r['ttft_cached_s']:4.2f}s | "
+            f"cache={r['cache_hit_pct']:4.1f}% | RAM_min={r['min_ram_free_gib']:.2f}GiB"
+        )
+    winner = ranked[0]
+    print("\nSnippet suggerito per `variants.<variante>.extra_args` nel preset:")
+    print(yaml.safe_dump({"extra_args": winner["args"]}, sort_keys=False).strip())
+    return 0
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher llama.cpp + Router")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
@@ -930,6 +1385,15 @@ def main() -> None:
             default=None,
             help="Modalità AI Focus da applicare quando --focus è attivo",
         )
+        p.add_argument(
+            "--gpu-profile",
+            choices=["stock", "quiet", "performance"],
+            default="stock",
+            help="Profilo GPU sicuro (zero overclock): stock (default), quiet o performance",
+        )
+        p.add_argument("--idle-timeout", type=float, default=0.0, help="Minuti di inattività prima dell'auto-shutdown (0=off)")
+        p.add_argument("--stop-on-battery", action="store_true", help="Spegne automaticamente se il portatile passa a batteria")
+        p.add_argument("--max-restarts", type=int, default=2, help="Max riavvii watchdog anti-hang")
         p.add_argument("--direct", action="store_true", help="Solo llama-server senza proxy FastAPI")
         p.add_argument("--startup-timeout", type=float, default=180.0)
         p.add_argument("--skip-preflight", action="store_true")
@@ -939,9 +1403,9 @@ def main() -> None:
             help="Blocca l'avvio se uno qualsiasi dei check RAM/VRAM/build emette avvisi",
         )
 
-    sub.add_parser("down", help="Spegne ordinatamente motore, llama-server e ripristina AI Focus")
+    sub.add_parser("down", help="Spegne ordinatamente motore, llama-server e ripristina AI Focus + GPU")
 
-    p_st = sub.add_parser("status", help="Stato processi, VRAM/RAM o comando manuale")
+    p_st = sub.add_parser("status", help="Stato processi, GPU, VRAM/RAM o comando manuale")
     p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale llama-server")
 
     p_b = sub.add_parser("bench", help="Benchmark ripetibile (200 / 4k / 16k tok) con TTFT, tok/s e cache_n")
@@ -949,6 +1413,12 @@ def main() -> None:
     p_b.add_argument("--model", type=str, default="qwen4-35b-a3b")
     p_b.add_argument("--runs", type=int, default=3)
     p_b.add_argument("--no-gate", action="store_true", help="Restituisce exit code 0 anche se un gate Q4 fallisce")
+
+    p_t = sub.add_parser("tune", help="Confronta profili thread/MoE/MTP1 in locale e stampa la configurazione migliore")
+    p_t.add_argument("--runs", type=int, default=2)
+    p_t.add_argument("--startup-timeout", type=float, default=180.0)
+    p_t.add_argument("--min-ram-gib", type=float, default=3.2)
+    p_t.add_argument("--min-vram-gib", type=float, default=1.0)
 
     args = parser.parse_args()
     try:
@@ -962,6 +1432,8 @@ def main() -> None:
             sys.exit(cmd_status(args))
         elif args.cmd == "bench":
             sys.exit(cmd_bench(args))
+        elif args.cmd == "tune":
+            sys.exit(cmd_tune(args))
     except Exception as exc:
         print(f"ERRORE: {exc}", file=sys.stderr)
         sys.exit(1)

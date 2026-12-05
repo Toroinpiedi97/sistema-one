@@ -297,6 +297,7 @@ class RouterConfig(BaseModel):
     shadow_mode: bool = False
     sqlite_path: str = "sysrouter_telemetry.db"
     store_probe_for_training: bool = True
+    tps_alert_threshold: float = 20.0
     system1: System1Config = Field(default_factory=System1Config)
     tool_trimming: ToolTrimmingConfig = Field(default_factory=ToolTrimmingConfig)
     output_budget: OutputBudgetConfig = Field(default_factory=OutputBudgetConfig)

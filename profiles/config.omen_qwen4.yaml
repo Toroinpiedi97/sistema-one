@@ -8,7 +8,8 @@ routing_mode: "unified"
 virtual_model_name: "sysrouter/auto"
 shadow_mode: false
 sqlite_path: "sysrouter_telemetry.db"
-store_probe_for_training: true
+store_probe_for_training: false
+tps_alert_threshold: 20.0
 
 system1:
   enabled: false

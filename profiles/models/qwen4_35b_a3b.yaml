@@ -55,6 +55,62 @@ base_args:
   - "none"
   - "--jinja"
 
+# Griglia sicura per `omen tune` (Ryzen AI 9 + RTX 5070 Ti):
+# Guardrail #33673: MAI --spec-draft-n-max >= 2
+tune_grid:
+  baseline_fit:
+    - "--fit"
+    - "on"
+    - "--fit-target"
+    - "1536"
+    - "--fit-ctx"
+    - "32768"
+    - "--spec-type"
+    - "none"
+  threads_10:
+    - "-t"
+    - "10"
+    - "-tb"
+    - "16"
+    - "--fit"
+    - "on"
+    - "--fit-target"
+    - "1536"
+    - "--fit-ctx"
+    - "32768"
+    - "--spec-type"
+    - "none"
+  threads_8_moecache:
+    - "-t"
+    - "8"
+    - "-tb"
+    - "16"
+    - "--fit"
+    - "on"
+    - "--fit-target"
+    - "1536"
+    - "--fit-ctx"
+    - "32768"
+    - "--moe-cache-mib"
+    - "2048"
+    - "--spec-type"
+    - "none"
+  mtp_depth1:
+    - "-t"
+    - "10"
+    - "-tb"
+    - "16"
+    - "--fit"
+    - "on"
+    - "--fit-target"
+    - "1536"
+    - "--fit-ctx"
+    - "32768"
+    - "--spec-type"
+    - "draft-mtp"
+    - "--spec-draft-n-max"
+    - "1"
+
 # Ordine raccomandato su 32 GiB RAM (1 quant alla volta):
 # 1) iq4_xs -> 2) q4_k_m -> 3) q5_k_m solo se RAM residua >= 3.2 GiB
 variants:

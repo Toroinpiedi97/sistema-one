@@ -1,12 +1,30 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import sqlite3
 import threading
 import time
 from typing import Any
 
 from app.schemas import RouteDecision
+
+_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_JWT]"),
+    (re.compile(r"\b(sk-(?:proj-|or-v1-)?[A-Za-z0-9_\-]{16,})\b"), "[REDACTED_KEY]"),
+    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH]"),
+    (re.compile(r"\b(AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_GOOGLE]"),
+    (re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
+]
+
+
+def redact_secrets(text: str) -> str:
+    """Oscura API key, JWT, Bearer token e password negli URL prima della persistenza su SQLite."""
+    out = text
+    for pattern, replacement in _SECRET_PATTERNS:
+        out = pattern.sub(replacement, out)
+    return out
 
 
 class TelemetryDB:
@@ -93,6 +111,7 @@ class TelemetryDB:
         had_input_error: bool,
         probe_snippet: str | None = None,
     ) -> None:
+        safe_probe = redact_secrets(probe_snippet)[:1200] if probe_snippet else None
         with self._lock:
             self._conn.execute(
                 """
@@ -127,7 +146,7 @@ class TelemetryDB:
                     int(decision.vram_switched),
                     int(had_input_error),
                     decision.reason[:200],
-                    probe_snippet[:1200] if probe_snippet else None,
+                    safe_probe,
                 ),
             )
             self._conn.commit()

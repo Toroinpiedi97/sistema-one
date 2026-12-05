@@ -175,10 +175,11 @@ def main() -> None:
 
     ok = train_laya_cpu(merged, args.base_model, args.variant, args.out, args.threads)
     if ok and args.reload_url:
-        import os
         import httpx
 
-        token = (args.token or os.getenv("SYSROUTER_ADMIN_TOKEN", "")).strip()
+        from app.security import resolve_admin_token
+
+        token = (args.token or resolve_admin_token()).strip()
         headers = {"Authorization": f"Bearer {token}"} if token else {}
         resp = httpx.post(args.reload_url, headers=headers, timeout=15.0)
         print(f"Hot-reload {args.reload_url} -> HTTP {resp.status_code}: {resp.text}")

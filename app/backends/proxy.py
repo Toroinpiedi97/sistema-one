@@ -9,6 +9,7 @@ from contextlib import AsyncExitStack
 from typing import Any
 
 import httpx
+import psutil
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.config import BackendKind, RouterConfig, RoutingMode, ThinkingParamMode, TierConfig
@@ -26,6 +27,7 @@ from app.schemas import (
 )
 from app.state.residency import ResidencyManager
 from app.storage.telemetry import TelemetryDB
+from app.system.optimizer import GpuSnapshot, ResourceOptimizer
 
 logger = logging.getLogger("sysrouter.proxy")
 
@@ -46,9 +48,11 @@ def _extract_llama_timings(data: dict[str, Any]) -> tuple[int | None, int | None
     raw_cache = timings.get("cache_n")
     raw_tps = timings.get("predicted_per_second")
 
-    prompt_n = int(raw_prompt) if isinstance(raw_prompt, (int, float)) else None
-    cache_n = int(raw_cache) if isinstance(raw_cache, (int, float)) else None
-    decode_tps = round(float(raw_tps), 2) if isinstance(raw_tps, (int, float)) else None
+    prompt_n = int(raw_prompt) if isinstance(raw_prompt, (int, float)) and not isinstance(raw_prompt, bool) else None
+    cache_n = int(raw_cache) if isinstance(raw_cache, (int, float)) and not isinstance(raw_cache, bool) else None
+    decode_tps = (
+        round(float(raw_tps), 2) if isinstance(raw_tps, (int, float)) and not isinstance(raw_tps, bool) else None
+    )
     return prompt_n, cache_n, decode_tps
 
 
@@ -75,6 +79,42 @@ def _extract_timings_from_sse_tail(tail_bytes: bytes) -> tuple[int | None, int |
     return None, None, None
 
 
+def diagnose_low_tps(
+    gpu_snap: GpuSnapshot | None,
+    ram_free_gib: float,
+    cache_hit_ratio: float | None,
+    on_battery: bool,
+) -> list[str]:
+    """Diagnostica le cause probabili quando decode tok/s scende sotto la soglia."""
+    causes: list[str] = []
+    reasons_lower = [r.lower() for r in (gpu_snap.throttle_reasons if gpu_snap else [])]
+    if on_battery or any("power" in r or "hw_slowdown" in r for r in reasons_lower):
+        causes.append("POWER_CAP_OR_BATTERY")
+    if gpu_snap and gpu_snap.available and (gpu_snap.temp_c >= 85 or any("thermal" in r for r in reasons_lower)):
+        causes.append("THERMAL_THROTTLING")
+    if gpu_snap and gpu_snap.available and gpu_snap.vram_free_mb < 900:
+        causes.append("VRAM_CONTENTION")
+    if ram_free_gib < 3.2:
+        causes.append("RAM_PAGING")
+    if cache_hit_ratio is not None and cache_hit_ratio < 0.50:
+        causes.append("PREFIX_CACHE_MISS")
+    if not causes:
+        causes.append("CPU_OR_MOE_BOTTLENECK")
+    return causes
+
+
+def _default_resource_probe() -> tuple[GpuSnapshot | None, float, bool]:
+    gpu = ResourceOptimizer()._query_nvidia_smi()
+    ram_free_gib = psutil.virtual_memory().available / (1024 ** 3)
+    on_battery = False
+    try:
+        batt = psutil.sensors_battery()
+        on_battery = bool(batt is not None and batt.power_plugged is False)
+    except Exception:
+        on_battery = False
+    return gpu, ram_free_gib, on_battery
+
+
 class InferenceProxy:
     def __init__(
         self,
@@ -84,6 +124,7 @@ class InferenceProxy:
         consultant: ArchitectConsultant,
         telemetry: TelemetryDB,
         tool_trimmer: CacheSafeToolTrimmer | None = None,
+        resource_probe: Callable[[], tuple[GpuSnapshot | None, float, bool]] | None = None,
     ) -> None:
         self._client = client
         self._residency = residency
@@ -91,6 +132,45 @@ class InferenceProxy:
         self._consultant = consultant
         self._telemetry = telemetry
         self._tool_trimmer = tool_trimmer or CacheSafeToolTrimmer()
+        self._resource_probe = resource_probe or _default_resource_probe
+        self._low_tps_streak: int = 0
+        self._last_tps_diagnosis: list[str] = []
+
+    async def _observe_tps(
+        self,
+        request_id: str,
+        cfg: RouterConfig,
+        prompt_n: int | None,
+        cache_n: int | None,
+        decode_tps: float | None,
+        ttft_ms: float | None,
+    ) -> float | None:
+        cache_hit_ratio: float | None = None
+        if prompt_n is not None and cache_n is not None and (prompt_n + cache_n) > 0:
+            cache_hit_ratio = cache_n / (prompt_n + cache_n)
+
+        if decode_tps is not None:
+            cache_str = f"{cache_hit_ratio * 100.0:.1f}%" if cache_hit_ratio is not None else "n/a"
+            ttft_str = f"{ttft_ms:.0f}ms" if ttft_ms is not None else "n/a"
+            logger.info("REQ=%s | TPS=%.1f tok/s | cache=%s | TTFT=%s", request_id[:8], decode_tps, cache_str, ttft_str)
+
+            if decode_tps < cfg.tps_alert_threshold:
+                self._low_tps_streak += 1
+                if self._low_tps_streak >= 2:
+                    gpu_snap, ram_free_gib, on_battery = await asyncio.to_thread(self._resource_probe)
+                    causes = diagnose_low_tps(gpu_snap, ram_free_gib, cache_hit_ratio, on_battery)
+                    self._last_tps_diagnosis = causes
+                    logger.warning(
+                        "TPS Guard (%d turni < %.1f tok/s, ultimo=%.1f): cause=%s",
+                        self._low_tps_streak,
+                        cfg.tps_alert_threshold,
+                        decode_tps,
+                        ", ".join(causes),
+                    )
+            else:
+                self._low_tps_streak = 0
+                self._last_tps_diagnosis = []
+        return cache_hit_ratio
 
     def _build_headers(
         self,
@@ -321,6 +401,7 @@ class InferenceProxy:
                     await stack.aclose()
                     total_ms = (time.perf_counter() - t_start) * 1000
                     prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
+                    await self._observe_tps(request_id, cfg, prompt_n, cache_n, decode_tps, ttft_ms)
                     await self._telemetry.record_finish(
                         request_id,
                         outcome,
@@ -347,6 +428,11 @@ class InferenceProxy:
             body = resp.json()
             total_ms = (time.perf_counter() - t_start) * 1000
             prompt_n, cache_n, decode_tps = _extract_llama_timings(body)
+            cache_hit_ratio = await self._observe_tps(request_id, cfg, prompt_n, cache_n, decode_tps, total_ms)
+            if decode_tps is not None:
+                diag_headers["X-SysRouter-Decode-TPS"] = f"{decode_tps:.2f}"
+            if cache_hit_ratio is not None:
+                diag_headers["X-SysRouter-Cache-Hit"] = f"{cache_hit_ratio:.4f}"
             await self._telemetry.record_finish(
                 request_id,
                 "ok",

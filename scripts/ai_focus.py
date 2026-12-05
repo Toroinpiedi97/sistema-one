@@ -23,11 +23,12 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from app.config import ConfigManager, OptimizerAction
+from app.security import resolve_admin_token
 from app.system.optimizer import ResourceOptimizer
 
 
 def _auth_headers(explicit_token: str | None) -> dict[str, str]:
-    token = (explicit_token or os.getenv("SYSROUTER_ADMIN_TOKEN", "")).strip()
+    token = (explicit_token or resolve_admin_token()).strip()
     if not token:
         return {}
     return {"Authorization": f"Bearer {token}"}

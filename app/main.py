@@ -109,6 +109,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Sistema One — Laya Multi-Decision Local Inference Engine", lifespan=lifespan)
+_last_activity_ts: float = time.monotonic()
 
 
 @app.get("/health")
@@ -118,6 +119,7 @@ async def health() -> dict[str, Any]:
     return {
         "status": "ok",
         "config_path": str(cfg_manager.path),
+        "idle_seconds": round(max(0.0, time.monotonic() - _last_activity_ts), 1),
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
         "system1_enabled": cfg.system1.enabled,
@@ -143,6 +145,8 @@ async def chat_completions(
     req: ChatCompletionRequest,
     x_session_id: str | None = Header(default=None),
 ):
+    global _last_activity_ts
+    _last_activity_ts = time.monotonic()
     cfg = cfg_manager.current
     request_id = uuid.uuid4().hex[:16]
     prompt_tokens = estimate_conversation_tokens(req.messages) + estimate_tools_tokens(req.tools)

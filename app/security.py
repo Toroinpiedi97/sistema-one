@@ -1,12 +1,17 @@
 from __future__ import annotations
 
+import getpass
 import hmac
 import os
+import platform
+import subprocess
+from pathlib import Path
 from urllib.parse import urlparse
 
 from fastapi import Header, HTTPException, Request
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+DEFAULT_ADMIN_TOKEN_FILE = Path(".runtime/admin.token")
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -15,6 +20,50 @@ def _extract_hostname(host_header: str) -> str:
         end = raw.find("]")
         return raw[1:end] if end != -1 else raw
     return raw.split(":", 1)[0]
+
+
+def resolve_admin_token(token_file: Path | None = None) -> str:
+    """Risolve il token admin da SYSROUTER_ADMIN_TOKEN oppure dal file .runtime/admin.token (fail-closed se vuoti)."""
+    env_token = os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip()
+    if env_token:
+        return env_token
+
+    candidate = token_file or Path(os.getenv("SYSROUTER_ADMIN_TOKEN_FILE", str(DEFAULT_ADMIN_TOKEN_FILE)))
+    try:
+        if candidate.is_file():
+            file_token = candidate.read_text(encoding="utf-8").strip()
+            if file_token:
+                return file_token
+    except Exception:
+        pass
+    return ""
+
+
+def write_secret_file(path: Path, value: str) -> Path:
+    """Scrive un segreto su disco in modo atomico con permessi restrittivi (0600 su POSIX, ACL utente su Windows)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(value.strip() + "\n", encoding="utf-8")
+    if platform.system().lower() != "windows":
+        os.chmod(tmp, 0o600)
+    os.replace(tmp, path)
+    if platform.system().lower() == "windows":
+        try:
+            user = getpass.getuser()
+            subprocess.run(
+                ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(R,W)"],
+                capture_output=True,
+                timeout=3.0,
+                check=False,
+            )
+        except Exception:
+            pass
+    else:
+        try:
+            os.chmod(path, 0o600)
+        except Exception:
+            pass
+    return path
 
 
 def require_admin_auth(
@@ -26,7 +75,7 @@ def require_admin_auth(
     Protegge TUTTI gli endpoint /v1/admin/* (GET e POST):
     1. Accetta solo Host loopback (mitiga DNS rebinding).
     2. Rifiuta Origin cross-site da browser.
-    3. Richiede Bearer token corrispondente a SYSROUTER_ADMIN_TOKEN (fail-closed se assente).
+    3. Richiede Bearer token da env o .runtime/admin.token (fail-closed se assente).
     """
     host_header = request.headers.get("host", "")
     if host_header:
@@ -40,7 +89,7 @@ def require_admin_auth(
         if origin_host not in _LOOPBACK_HOSTS:
             raise HTTPException(status_code=403, detail="Origin cross-site non consentito")
 
-    expected = os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip()
+    expected = resolve_admin_token()
     if not expected:
         raise HTTPException(
             status_code=403,
