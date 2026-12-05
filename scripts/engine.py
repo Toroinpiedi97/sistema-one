@@ -40,6 +40,14 @@ if str(_REPO_ROOT) not in sys.path:
 
 from app.config import ConfigManager, OptimizerAction
 from app.security import write_secret_file
+from app.system.diagnostics import (
+    print_audit_report,
+    print_doctor_report,
+    print_soak_report,
+    run_audit,
+    run_doctor,
+    run_soak,
+)
 from app.system.gpu_controller import (
     GpuController,
     build_cuda_env,
@@ -49,8 +57,8 @@ from app.system.gpu_controller import (
 from app.system.optimizer import ResourceOptimizer
 from scripts.setup_model import DEFAULT_PRESET, load_preset, resolve_variant
 
-RUNTIME_DIR = _REPO_ROOT / ".runtime"
-LOGS_DIR = _REPO_ROOT / "logs"
+RUNTIME_DIR = Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime"))
+LOGS_DIR = Path(os.getenv("SYSROUTER_LOGS_DIR") or str(_REPO_ROOT / "logs"))
 PID_FILE = RUNTIME_DIR / "engine.pid"
 LOCK_FILE = RUNTIME_DIR / "engine.lock"
 STOP_FILE = RUNTIME_DIR / "engine.stop"
@@ -241,11 +249,17 @@ def _parse_llama_build(version_output: str) -> int | None:
     return None
 
 
+def _exec_cmd(cmd: list[str]) -> list[str]:
+    if platform.system().lower() == "windows" and cmd and cmd[0].lower().endswith((".cmd", ".bat")):
+        return ["cmd.exe", "/d", "/c", *cmd]
+    return cmd
+
+
 def _check_llama_build(binary: str, min_build: int) -> tuple[bool, int | None, str]:
     """Verifica che la build di llama-server rispetti min_build."""
     try:
         proc = subprocess.run(
-            [binary, "--version"],
+            _exec_cmd([binary, "--version"]),
             capture_output=True,
             text=True,
             timeout=5.0,
@@ -305,13 +319,19 @@ def _wait_health(
                 return True
         except Exception:
             pass
-        time.sleep(0.5)
+        time.sleep(0.2)
     return False
 
 
 def _stop_subprocess(proc: subprocess.Popen[Any] | None, timeout_s: float = 10.0) -> None:
     if proc is None or proc.poll() is not None:
         return
+    try:
+        _terminate_process_tree(psutil.Process(proc.pid), timeout_s=timeout_s)
+        proc.wait(timeout=2.0)
+        return
+    except Exception:
+        pass
     try:
         proc.terminate()
         proc.wait(timeout=timeout_s)
@@ -552,7 +572,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         llama_bin=args.llama_bin,
         models_dir_override=args.models_dir,
     )
-    router_cfg_path = _REPO_ROOT / str(preset.get("router_config", "profiles/config.omen_qwen4.yaml"))
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
     router_cfg = ConfigManager(router_cfg_path).current
 
     existing = _read_pid_state()
@@ -645,7 +666,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             popen_kwargs["start_new_session"] = True
 
         print(f"[Engine] Avvio llama-server ({chosen_variant}) su {llama_url} ...")
-        llama_proc = subprocess.Popen(llama_cmd, **popen_kwargs)
+        llama_proc = subprocess.Popen(_exec_cmd(llama_cmd), **popen_kwargs)
         job.assign(llama_proc.pid)
 
         if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
@@ -718,6 +739,10 @@ def cmd_run(args: argparse.Namespace) -> int:
         max_restarts = max(0, int(getattr(args, "max_restarts", 2)))
         idle_timeout_min = float(getattr(args, "idle_timeout", 0.0) or 0.0)
         stop_on_battery = bool(getattr(args, "stop_on_battery", False))
+        watchdog_interval = float(os.getenv("SYSROUTER_WATCHDOG_INTERVAL_S", "20.0"))
+        guard_interval = float(os.getenv("SYSROUTER_GUARD_INTERVAL_S", "15.0"))
+        watchdog_backoff = float(os.getenv("SYSROUTER_WATCHDOG_BACKOFF_S", "3.0"))
+        loop_sleep = max(0.05, min(0.5, watchdog_interval / 4.0, guard_interval / 4.0))
 
         last_wall = time.time()
         last_mono = time.monotonic()
@@ -753,8 +778,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                 print(f"[Watchdog] Rilevato risveglio da sleep (+{sleep_jump}s): controllo /health...", file=sys.stderr)
                 last_health_check = 0.0
 
-            # Watchdog anti-hang su /health (ogni 20s)
-            if now_mono - last_health_check >= 20.0:
+            # Watchdog anti-hang su /health
+            if now_mono - last_health_check >= watchdog_interval:
                 last_health_check = now_mono
                 ok_health = False
                 try:
@@ -773,8 +798,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         restarts_used += 1
                         print(f"[Watchdog] Riavvio llama-server ({restarts_used}/{max_restarts})...", file=sys.stderr)
                         _stop_subprocess(llama_proc)
-                        time.sleep(3.0)
-                        llama_proc = subprocess.Popen(llama_cmd, **popen_kwargs)
+                        time.sleep(watchdog_backoff)
+                        llama_proc = subprocess.Popen(_exec_cmd(llama_cmd), **popen_kwargs)
                         job.assign(llama_proc.pid)
                         if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
                             print("[Watchdog] Riavvio llama-server fallito.", file=sys.stderr)
@@ -784,8 +809,8 @@ def cmd_run(args: argparse.Namespace) -> int:
                         state["llama_create_time"] = _safe_create_time(llama_proc.pid)
                         _write_json_atomic(PID_FILE, state)
 
-            # Guardia GPU / RAM / Batteria / Idle auto-shutdown (ogni 15s)
-            if now_mono - last_guard_check >= 15.0:
+            # Guardia GPU / RAM / Batteria / Idle auto-shutdown
+            if now_mono - last_guard_check >= guard_interval:
                 last_guard_check = now_mono
                 gpu_snap = gpu_ctrl.snapshot()
                 for warn in diagnose_gpu_health(gpu_snap):
@@ -819,7 +844,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                         stopping = True
                         break
 
-            time.sleep(0.5)
+            time.sleep(loop_sleep)
 
         return 0
     finally:
@@ -857,7 +882,8 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 def cmd_up(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
-    router_cfg_path = _REPO_ROOT / str(preset.get("router_config", "profiles/config.omen_qwen4.yaml"))
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
     router_cfg = ConfigManager(router_cfg_path).current
 
     existing = _read_pid_state()
@@ -868,9 +894,18 @@ def cmd_up(args: argparse.Namespace) -> int:
     run_cmd = [
         sys.executable,
         str(Path(__file__).resolve()),
-        "run",
         "--preset",
         str(args.preset),
+    ]
+    if args.variant:
+        run_cmd.extend(["--variant", args.variant])
+    if args.llama_bin:
+        run_cmd.extend(["--llama-bin", args.llama_bin])
+    if args.models_dir:
+        run_cmd.extend(["--models-dir", str(args.models_dir)])
+
+    run_cmd.extend([
+        "run",
         "--startup-timeout",
         str(args.startup_timeout),
         "--gpu-profile",
@@ -879,19 +914,13 @@ def cmd_up(args: argparse.Namespace) -> int:
         str(getattr(args, "idle_timeout", 0.0) or 0.0),
         "--max-restarts",
         str(getattr(args, "max_restarts", 2)),
-    ]
-    if args.variant:
-        run_cmd.extend(["--variant", args.variant])
+    ])
     if args.focus:
         run_cmd.append("--focus")
     if getattr(args, "focus_mode", None):
         run_cmd.extend(["--focus-mode", args.focus_mode])
     if args.direct:
         run_cmd.append("--direct")
-    if args.llama_bin:
-        run_cmd.extend(["--llama-bin", args.llama_bin])
-    if args.models_dir:
-        run_cmd.extend(["--models-dir", str(args.models_dir)])
     if args.skip_preflight:
         run_cmd.append("--skip-preflight")
     if getattr(args, "strict_preflight", False):
@@ -941,7 +970,7 @@ def cmd_up(args: argparse.Namespace) -> int:
 
 def cmd_down(_args: argparse.Namespace) -> int:
     state = _read_pid_state()
-    state_file = ".runtime/ai_focus_state.json"
+    state_file = str(RUNTIME_DIR / "ai_focus_state.json")
     gpu_state_file = GPU_STATE_FILE
     watched_pids: set[int] = set()
     admin_tok_path: Path | None = None
@@ -1267,7 +1296,7 @@ def cmd_tune(args: argparse.Namespace) -> int:
 
         try:
             proc = subprocess.Popen(
-                cmd,
+                _exec_cmd(cmd),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
                 cwd=str(_REPO_ROOT),
@@ -1367,6 +1396,48 @@ def cmd_tune(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_doctor(args: argparse.Namespace) -> int:
+    report = run_doctor(
+        args.preset,
+        args.variant,
+        llama_bin=args.llama_bin,
+        models_dir_override=args.models_dir,
+        runtime_dir=RUNTIME_DIR,
+        verify_sha256=args.verify_sha256,
+        strict=args.strict,
+    )
+    print_doctor_report(report)
+    return int(report["exit_code"])
+
+
+def cmd_soak(args: argparse.Namespace) -> int:
+    preset = load_preset(args.preset)
+    report = run_soak(
+        args.url,
+        args.model,
+        turns=args.turns,
+        gates=preset.get("bench_gates", {}),
+        skip_tool_tests=args.skip_tool_tests,
+        min_free_ram_gib=args.min_ram_gib,
+        min_free_vram_gib=args.min_vram_gib,
+        api_key=os.getenv("LLAMA_API_KEY") or None,
+    )
+    print_soak_report(report)
+    return int(report["exit_code"])
+
+
+def cmd_audit(args: argparse.Namespace) -> int:
+    preset = load_preset(args.preset)
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
+    router_cfg = ConfigManager(router_cfg_path).current
+    db_path = args.db or Path(router_cfg.sqlite_path)
+    runtime_dir = args.runtime_dir or RUNTIME_DIR
+    report = run_audit(runtime_dir=runtime_dir, db_path=db_path)
+    print_audit_report(report)
+    return int(report["exit_code"])
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher llama.cpp + Router")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
@@ -1420,6 +1491,22 @@ def main() -> None:
     p_t.add_argument("--min-ram-gib", type=float, default=3.2)
     p_t.add_argument("--min-vram-gib", type=float, default=1.0)
 
+    p_doc = sub.add_parser("doctor", help="Controllo pre-avvio (build, GGUF, porte, .runtime, RAM, GPU, batteria)")
+    p_doc.add_argument("--verify-sha256", action="store_true", help="Verifica anche SHA256 del file GGUF")
+    p_doc.add_argument("--strict", action="store_true", help="Fallisce (exit 1) anche in presenza di WARN")
+
+    p_sk = sub.add_parser("soak", help="Soak test live: #33743 thinking, tool/diff, sidecar, cancel e N turni")
+    p_sk.add_argument("--url", type=str, default="http://127.0.0.1:4000")
+    p_sk.add_argument("--model", type=str, default="sysrouter/auto")
+    p_sk.add_argument("--turns", type=int, default=60)
+    p_sk.add_argument("--skip-tool-tests", action="store_true")
+    p_sk.add_argument("--min-ram-gib", type=float, default=3.2)
+    p_sk.add_argument("--min-vram-gib", type=float, default=1.0)
+
+    p_au = sub.add_parser("audit", help="Audit post-sessione: 0 residui .runtime, 0 segreti in SQLite e KPI")
+    p_au.add_argument("--db", type=Path, default=None)
+    p_au.add_argument("--runtime-dir", type=Path, default=None)
+
     args = parser.parse_args()
     try:
         if args.cmd == "run":
@@ -1434,6 +1521,12 @@ def main() -> None:
             sys.exit(cmd_bench(args))
         elif args.cmd == "tune":
             sys.exit(cmd_tune(args))
+        elif args.cmd == "doctor":
+            sys.exit(cmd_doctor(args))
+        elif args.cmd == "soak":
+            sys.exit(cmd_soak(args))
+        elif args.cmd == "audit":
+            sys.exit(cmd_audit(args))
     except Exception as exc:
         print(f"ERRORE: {exc}", file=sys.stderr)
         sys.exit(1)

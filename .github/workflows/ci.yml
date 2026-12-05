@@ -1,0 +1,65 @@
+name: Sistema One CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  test-matrix:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+
+      - name: Run pytest (unit, YAML contracts & E2E lifecycle/faults)
+        run: pytest -v
+
+      - name: Verify Linux wrapper (omen.sh)
+        if: runner.os == 'Linux'
+        run: |
+          bash -n scripts/omen.sh
+          ./scripts/omen.sh setup --list
+          ./scripts/omen.sh doctor --help
+          ./scripts/omen.sh soak --help
+          ./scripts/omen.sh audit --help
+
+      - name: Verify Windows wrapper (omen.ps1)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path "scripts/omen.ps1").Path,
+            [ref]$tokens,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | ForEach-Object { Write-Error $_.Message }
+            exit 1
+          }
+          .\scripts\omen.ps1 setup --list
+          .\scripts\omen.ps1 doctor --help
+          .\scripts\omen.ps1 soak --help
+          .\scripts\omen.ps1 audit --help

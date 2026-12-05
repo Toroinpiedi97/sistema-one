@@ -8,9 +8,11 @@ from collections.abc import AsyncIterator, Callable
 from contextlib import AsyncExitStack
 from typing import Any
 
+import anyio
 import httpx
 import psutil
 from fastapi.responses import JSONResponse, StreamingResponse
+from starlette.background import BackgroundTask
 
 from app.config import BackendKind, RouterConfig, RoutingMode, ThinkingParamMode, TierConfig
 from app.router.consult import ArchitectConsultant
@@ -372,33 +374,21 @@ class InferenceProxy:
                 await stack.aclose()
                 raise
 
-            async def safe_byte_stream() -> AsyncIterator[bytes]:
-                ttft_ms: float | None = None
-                outcome = "ok"
-                tail_buf = bytearray()
-                try:
-                    async for chunk in upstream_resp.aiter_raw():
-                        if ttft_ms is None and chunk:
-                            ttft_ms = (time.perf_counter() - t_start) * 1000
-                        if chunk:
-                            tail_buf.extend(chunk)
-                            if len(tail_buf) > 8192:
-                                del tail_buf[:-8192]
-                        yield chunk
-                except asyncio.CancelledError:
-                    outcome = "client_cancelled"
-                    raise
-                except Exception as exc:
-                    outcome = "stream_aborted"
-                    logger.error("Stream interrotto a metà (%s): %s", tier.value, exc)
-                    # Bug 8 fix: emette un frame SSE di errore pulito invece di troncare silenziosamente
-                    err_frame = json.dumps(
-                        {"error": {"message": f"SysRouter stream interrupted: {exc}", "type": "upstream_stream_error"}}
-                    )
-                    yield f"\ndata: {err_frame}\n\ndata: [DONE]\n\n".encode()
-                finally:
-                    await upstream_resp.aclose()
-                    await stack.aclose()
+            ttft_ms: float | None = None
+            outcome = "ok"
+            tail_buf = bytearray()
+            finalized = False
+
+            async def _finalize_stream() -> None:
+                nonlocal finalized
+                if finalized:
+                    return
+                finalized = True
+                with anyio.CancelScope(shield=True):
+                    try:
+                        await upstream_resp.aclose()
+                    finally:
+                        await stack.aclose()
                     total_ms = (time.perf_counter() - t_start) * 1000
                     prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
                     await self._observe_tps(request_id, cfg, prompt_n, cache_n, decode_tps, ttft_ms)
@@ -414,10 +404,47 @@ class InferenceProxy:
                         decode_tps=decode_tps,
                     )
 
+            async def safe_byte_stream() -> AsyncIterator[bytes]:
+                nonlocal ttft_ms, outcome
+                try:
+                    async for chunk in upstream_resp.aiter_raw():
+                        if ttft_ms is None and chunk:
+                            ttft_ms = (time.perf_counter() - t_start) * 1000
+                        if chunk:
+                            tail_buf.extend(chunk)
+                            if len(tail_buf) > 8192:
+                                del tail_buf[:-8192]
+                        yield chunk
+                except (asyncio.CancelledError, GeneratorExit):
+                    outcome = "client_cancelled"
+                    raise
+                except Exception as exc:
+                    outcome = "stream_aborted"
+                    logger.error("Stream interrotto a metà (%s): %s", tier.value, exc)
+                    # Bug 8 fix: emette un frame SSE di errore pulito invece di troncare silenziosamente
+                    err_frame = json.dumps(
+                        {"error": {"message": f"SysRouter stream interrupted: {exc}", "type": "upstream_stream_error"}}
+                    )
+                    yield f"\ndata: {err_frame}\n\ndata: [DONE]\n\n".encode()
+                finally:
+                    await _finalize_stream()
+
+            stream_gen = safe_byte_stream()
+
+            async def _ensure_closed() -> None:
+                nonlocal outcome
+                if not finalized:
+                    outcome = "client_cancelled"
+                    try:
+                        await stream_gen.aclose()
+                    finally:
+                        await _finalize_stream()
+
             return StreamingResponse(
-                safe_byte_stream(),
+                stream_gen,
                 media_type="text/event-stream",
                 headers={**diag_headers, "Cache-Control": "no-cache", "Connection": "keep-alive"},
+                background=BackgroundTask(_ensure_closed),
             )
 
         # Modalità non-streaming

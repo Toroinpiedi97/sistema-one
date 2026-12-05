@@ -30,11 +30,17 @@ def is_sidecar_request(req: ChatCompletionRequest) -> bool:
     """Identifica richieste collaterali dell'IDE (titoli, condense, riassunti) che non devono toccare stato o MoE."""
     if req.tools:
         return False
-    if req.max_tokens is not None and req.max_tokens <= 64 and len(req.messages) <= 3:
-        return True
 
     combined = "\n".join(extract_message_text(m) for m in req.messages[-2:])[:1500]
-    return any(p.search(combined) for p in _SIDECAR_PATTERNS)
+    if any(p.search(combined) for p in _SIDECAR_PATTERNS):
+        return True
+
+    if req.max_tokens is not None and req.max_tokens <= 64 and len(req.messages) <= 3:
+        total_chars = sum(len(extract_message_text(m)) for m in req.messages)
+        if total_chars <= 800:
+            return True
+
+    return False
 
 
 def is_file_read_message(message: dict[str, Any]) -> bool:
