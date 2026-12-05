@@ -1,6 +1,7 @@
 # Profilo Sistema One — Unified Single-Model su llama.cpp (HP Omen Max AI)
 # Usa solo worker_fast puntato a llama-server locale (127.0.0.1:8081/v1).
-# Nessun swap VRAM, nessun consulto, pruning/Laya spenti di default per massima prefix-cache safety su Gated DeltaNet.
+# Fase 1 attiva di default: regole deterministiche + override (@trivial/@std/@deep) su thinking_budget_tokens.
+# Invarianti Gated DeltaNet: pruning=false, thinking_param_mode=none, max_tokens non troncativo, tool fissi.
 
 host: "127.0.0.1"
 port: 4000
@@ -8,31 +9,54 @@ routing_mode: "unified"
 virtual_model_name: "sysrouter/auto"
 shadow_mode: false
 sqlite_path: "sysrouter_telemetry.db"
-store_probe_for_training: false
+store_probe_for_training: true
 tps_alert_threshold: 20.0
 
 system1:
-  enabled: false
+  enabled: false                             # Fase 1: false | Fase 2: true con shadow_mode: true | Fase 3 Go: true + shadow_mode: false
   engine: "laya"
+  laya_model: "convaiinnovations/laya"
+  laya_subfolder: "multilingual"
+  laya_checkpoint_path: "models/laya_router"
+  laya_calibration_path: "models/laya_calibration.json"
+  laya_warmup_on_start: true
   laya_device: "cpu"
   laya_cpu_threads: 4
+  retrain_min_labeled_samples: 300
+  abstain_margin: 0.12
+  error_severity_threshold: 0.65
+
+thinking_budget:
+  # Controllo cache-safe lato sampler per llama-server (valori da validare con scripts/bench_phase0_budget.py)
+  enabled: true
+  trivial_tokens: 0                          # Alza a 128-256 se Fase 0 mostra degradazione a 0 su Qwen4
+  standard_tokens: 1024                      # Tarabile in [1024, 2048] dopo Fase 0
+  deep_tokens: -1                            # Illimitato
+
+unified_rules:
+  enabled: true
+  trivial_max_chars: 180
+  deep_min_chars: 700
+  deep_min_files: 3
+  deep_min_code_blocks: 2
+  deep_min_err_streak: 2
+  overrouted_min_thinking_tokens: 1000
+  overrouted_max_output_tokens: 150
 
 tool_trimming:
-  # Filtro statico di sessione (cache-safe su GDN); disattivalo se preferisci passthrough totale
-  enabled: true
+  # OFF su Qwen4 / Gated DeltaNet (Specifica v2 Sez. 1 & 7: nessuna manipolazione della lista tool)
+  enabled: false
   cache_safe_session_lock: true
   allow_drop_on_short_turns: 0
 
 output_budget:
-  enabled: true
+  # Nessun cap rigido su max_tokens nei turni agentici: il costo si controlla via thinking_budget_tokens
+  enabled: false
+  apply_max_tokens_cap: false
   trivial_max_tokens: null
   standard_max_tokens: null
   worker_think_max_tokens: null
   deep_max_tokens: null
-  trivial_thinking: false
-  standard_thinking: false
-  worker_think_thinking: true
-  deep_thinking: true
   thinking_override: "auto"
   strip_stray_think_when_disabled: true
 
@@ -93,7 +117,8 @@ tiers:
     base_url: "${LLAMA_SERVER_URL:-http://127.0.0.1:8081/v1}"
     model: "${LLAMA_MODEL_NAME:-qwen4-35b-a3b}"
     api_key: "${LLAMA_API_KEY:-local}"
+    num_ctx: 32768
     timeout_s: 300.0
     is_local: true
-    # Controllo thinking adattivo + toggle live (auto/on/off) con fallback automatico anti-#33743
-    thinking_param_mode: "llama_chat_template_kwargs"
+    # Invariante prefix-cache: mai variare reasoning_effort o enable_thinking per turno (controllo via thinking_budget_tokens)
+    thinking_param_mode: "none"

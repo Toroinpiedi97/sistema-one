@@ -258,48 +258,55 @@ def test_cache_safe_tool_trimmer_saves_tokens_and_locks_session() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Laya 4-Head Multi-Decision Engine & 3-Zone Anti-Swap Policy
+# 5. Laya 2-Head Multi-Decision Engine (choice/noul) & 3-Zone Anti-Swap Policy
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.asyncio
 async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
     scenario = {"mode": "z1_trivial"}
+    captured_questions: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        assert isinstance(body["questions"], dict)
+        captured_questions.append(body["questions"])
         if scenario["mode"] == "z1_trivial":
             return httpx.Response(
                 200,
                 json={
-                    "results": [
-                        {"probabilities": {"yes": 0.12}},  # routing_deep -> Z1
-                        {"probabilities": {"yes": 0.10}},  # needs_tools -> NONE
-                        {"probabilities": {"yes": 0.15}},  # needs_heavy_pruning -> EPOCH_STANDARD
-                        {"probabilities": {"yes": 0.88}},  # is_trivial -> TRIVIAL
-                    ]
+                    "answers": {
+                        "effort_level": {
+                            "type": "choice",
+                            "choice": "trivial",
+                            "probabilities": {"trivial": 0.88, "standard": 0.08, "deep": 0.04},
+                        }
+                    }
                 },
             )
         if scenario["mode"] == "z2_uncertain":
             return httpx.Response(
                 200,
                 json={
-                    "results": [
-                        {"probabilities": {"yes": 0.58}, "abstained": True},  # Z2 -> WORKER_THINK (0 swap!)
-                        {"probabilities": {"yes": 0.85}},
-                        {"probabilities": {"yes": 0.78}},  # aggressive pruning
-                        {"probabilities": {"yes": 0.10}},
-                    ]
+                    "answers": {
+                        "effort_level": {
+                            "type": "choice",
+                            "choice": "standard",
+                            "probabilities": {"trivial": 0.06, "standard": 0.48, "deep": 0.46},
+                        }
+                    }
                 },
             )
         return httpx.Response(
             200,
             json={
-                "results": [
-                    {"probabilities": {"yes": 0.89}},  # Z3 -> Consulto prima, poi Architect
-                    {"probabilities": {"yes": 0.90}},
-                    {"probabilities": {"yes": 0.20}},
-                    {"probabilities": {"yes": 0.05}},
-                ]
+                "answers": {
+                    "effort_level": {
+                        "type": "choice",
+                        "choice": "deep",
+                        "probabilities": {"trivial": 0.03, "standard": 0.08, "deep": 0.89},
+                    }
+                }
             },
         )
 
@@ -310,6 +317,7 @@ async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
         laya_endpoint="http://127.0.0.1:8100/predict",
         worker_direct_max_prob=0.50,
         architect_prob_threshold=0.75,
+        abstain_margin=0.12,
         consult_before_escalate=True,
         max_consults_before_escalate=1,
     )
@@ -318,16 +326,17 @@ async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
     async with httpx.AsyncClient(transport=transport) as client:
         s1 = System1Classifier(client)
 
-        # Zona 1: Trivial -> Worker diretto, thinking OFF, cap 768, tools NONE
+        # Zona 1: Trivial -> Worker diretto, thinking OFF, cap 768, backend=laya
         d1 = await s1.classify(req, cfg)
         assert d1.source == RoutingSource.SYSTEM1_LAYA
+        assert d1.system1_backend == "laya"
         assert d1.executed_tier == TierName.WORKER_FAST
         assert d1.complexity == ComplexityClass.TRIVIAL
         assert d1.thinking_enabled is False
         assert d1.max_tokens_cap == 768
-        assert d1.tool_profile == ToolProfile.NONE
+        assert d1.tool_profile == ToolProfile.CORE
 
-        # Zona 2 (incerto/abstain): resta su WORKER_FAST (0 VRAM swap!) ma abilita thinking breve + aggressive pruning
+        # Zona 2 (incerto/abstain: p1-p2=0.02 <= 0.12): resta su WORKER_FAST (0 VRAM swap!) ma abilita thinking breve
         scenario["mode"] = "z2_uncertain"
         d2 = await s1.classify(req, cfg)
         assert d2.executed_tier == TierName.WORKER_FAST
@@ -335,7 +344,6 @@ async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
         assert d2.thinking_enabled is True
         assert d2.max_tokens_cap == 3072
         assert d2.abstained is True
-        assert d2.pruning_level == PruningLevel.AGGRESSIVE
 
         # Zona 3 (primo turno): Consulto MoE compatto prima di full escalation
         scenario["mode"] = "z3_deep"
@@ -353,6 +361,7 @@ async def test_laya_3zone_antiswap_and_4head_decisions() -> None:
         assert d3_full.complexity == ComplexityClass.DEEP
         assert d3_full.thinking_enabled is True
         assert d3_full.max_tokens_cap == 6144
+        assert all("effort_level" in q for q in captured_questions)
 
 
 # ---------------------------------------------------------------------------

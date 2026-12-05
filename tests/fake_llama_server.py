@@ -101,6 +101,12 @@ def main() -> None:
                     state["requests"].append(body)
                     mode = state["mode"]
                     state["active_slots"] += 1
+                    prev_effort = state.get("last_reasoning_effort")
+                    ctk = body.get("chat_template_kwargs") if isinstance(body.get("chat_template_kwargs"), dict) else {}
+                    cur_effort = body.get("reasoning_effort") or ctk.get("reasoning_effort")
+                    effort_changed = cur_effort is not None and prev_effort is not None and cur_effort != prev_effort
+                    if cur_effort is not None:
+                        state["last_reasoning_effort"] = cur_effort
 
                 try:
                     msgs = body.get("messages") or []
@@ -112,12 +118,40 @@ def main() -> None:
                     else:
                         reply = "OK"
 
+                    budget = body.get("thinking_budget_tokens")
+                    if budget == 0:
+                        reasoning_tok = 0
+                        reasoning_txt = ""
+                    elif isinstance(budget, int) and budget > 0:
+                        reasoning_tok = min(budget, 256)
+                        reasoning_txt = "thinking " * max(1, reasoning_tok // 4)
+                    else:
+                        reasoning_tok = 1200 if "overthink" in last_txt.lower() else 128
+                        reasoning_txt = "deep thinking " * 20
+
+                    output_tok = max(8, len(reply) // 3)
+                    usage = {
+                        "prompt_tokens": 1000,
+                        "completion_tokens": reasoning_tok + output_tok,
+                        "completion_tokens_details": {"reasoning_tokens": reasoning_tok},
+                    }
+                    cache_n = 0 if (body.get("cache_prompt") is False or effort_changed) else 900
                     timings = {
                         "prompt_n": 100,
-                        "cache_n": 0 if body.get("cache_prompt") is False else 900,
+                        "cache_n": cache_n,
                         "prompt_ms": 120.0,
                         "predicted_per_second": 28.5,
                     }
+
+                    tool_calls_payload = None
+                    if "emit_tool_call" in last_txt.lower():
+                        tool_calls_payload = [
+                            {
+                                "id": "call_1",
+                                "type": "function",
+                                "function": {"name": "read_file", "arguments": '{"path": "app/main.py"}'},
+                            }
+                        ]
 
                     if body.get("stream"):
                         self.send_response(200)
@@ -128,15 +162,20 @@ def main() -> None:
 
                         chunks = 25 if mode == "slow_stream" else 2
                         try:
+                            if reasoning_txt:
+                                r_frame = {"choices": [{"index": 0, "delta": {"reasoning_content": reasoning_txt}}]}
+                                self.wfile.write(f"data: {json.dumps(r_frame)}\n\n".encode("utf-8"))
+                                self.wfile.flush()
                             for idx in range(chunks):
-                                frame = {
-                                    "choices": [{"index": 0, "delta": {"content": "chunk " if idx > 0 else reply}}]
-                                }
+                                delta: dict[str, Any] = {"content": "chunk " if idx > 0 else reply}
+                                if idx == 0 and tool_calls_payload:
+                                    delta["tool_calls"] = tool_calls_payload
+                                frame = {"choices": [{"index": 0, "delta": delta}]}
                                 self.wfile.write(f"data: {json.dumps(frame)}\n\n".encode("utf-8"))
                                 self.wfile.flush()
                                 if mode == "slow_stream":
                                     time.sleep(0.12)
-                            final_frame = {"choices": [], "timings": timings}
+                            final_frame = {"choices": [], "timings": timings, "usage": usage}
                             self.wfile.write(f"data: {json.dumps(final_frame)}\n\n".encode("utf-8"))
                             self.wfile.write(b"data: [DONE]\n\n")
                             self.wfile.flush()
@@ -144,12 +183,21 @@ def main() -> None:
                             pass
                         return
 
+                    msg_payload: dict[str, Any] = {
+                        "role": "assistant",
+                        "content": reply,
+                        "reasoning_content": reasoning_txt,
+                    }
+                    if tool_calls_payload:
+                        msg_payload["tool_calls"] = tool_calls_payload
+
                     self._send_json(
                         200,
                         {
                             "id": "fake-cmpl-1",
                             "object": "chat.completion",
-                            "choices": [{"index": 0, "message": {"role": "assistant", "content": reply}, "finish_reason": "stop"}],
+                            "choices": [{"index": 0, "message": msg_payload, "finish_reason": "stop"}],
+                            "usage": usage,
                             "timings": timings,
                         },
                     )

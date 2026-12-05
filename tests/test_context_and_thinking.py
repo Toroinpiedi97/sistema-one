@@ -109,7 +109,20 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     cfg = ConfigManager(_REPO_ROOT / "profiles/config.omen_qwen4.yaml").current
     sessions = SessionStore(cfg.session)
 
-    # 1. Domanda semplice -> STANDARD, thinking OFF, nessun troncamento max_tokens
+    # 1a. Domanda triviale breve -> TRIVIAL, thinking_budget_tokens=0 (OFF), nessun troncamento max_tokens
+    req_trivial = ChatCompletionRequest(
+        model="sysrouter/auto",
+        messages=[{"role": "user", "content": "Spiega cosa fa zip in Python"}],
+    )
+    obs_triv = sessions.observe_turn(req_trivial.messages, explicit_session_id="s-triv")
+    dec_triv = evaluate_tier0(req_trivial, cfg, obs_triv, thinking_override=ThinkingOverrideMode.AUTO)
+    assert dec_triv is not None
+    assert dec_triv.complexity == ComplexityClass.TRIVIAL
+    assert dec_triv.thinking_enabled is False
+    assert dec_triv.thinking_budget_tokens == 0
+    assert dec_triv.max_tokens_cap is None
+
+    # 1b. Domanda coding standard -> STANDARD, budget finito (1024), nessun troncamento max_tokens
     req_simple = ChatCompletionRequest(
         model="sysrouter/auto",
         messages=[{"role": "user", "content": "Aggiungi un print nella funzione foo"}],
@@ -118,10 +131,11 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     dec = evaluate_tier0(req_simple, cfg, obs, thinking_override=ThinkingOverrideMode.AUTO)
     assert dec is not None
     assert dec.complexity == ComplexityClass.STANDARD
-    assert dec.thinking_enabled is False
+    assert dec.thinking_enabled is True
+    assert dec.thinking_budget_tokens == 1024
     assert dec.max_tokens_cap is None
 
-    # 2. Keyword architettura/debug -> WORKER_THINK, thinking ON
+    # 2. Keyword architettura/debug -> DEEP, budget illimitato (-1)
     req_kw = ChatCompletionRequest(
         model="sysrouter/auto",
         messages=[{"role": "user", "content": "Analizza la race condition nel worker"}],
@@ -129,10 +143,11 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     obs_kw = sessions.observe_turn(req_kw.messages, explicit_session_id="s-kw")
     dec_kw = evaluate_tier0(req_kw, cfg, obs_kw, thinking_override=ThinkingOverrideMode.AUTO)
     assert dec_kw is not None
-    assert dec_kw.complexity == ComplexityClass.WORKER_THINK
+    assert dec_kw.complexity == ComplexityClass.DEEP
     assert dec_kw.thinking_enabled is True
+    assert dec_kw.thinking_budget_tokens == -1
 
-    # 3. Primo errore in tool output -> WORKER_THINK, thinking ON
+    # 3. Primo errore in tool output -> budget attivo (STANDARD o DEEP)
     req_err = ChatCompletionRequest(
         model="sysrouter/auto",
         messages=[
@@ -144,10 +159,10 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     assert obs_err.latest_error_sig is not None
     dec_err = evaluate_tier0(req_err, cfg, obs_err, thinking_override=ThinkingOverrideMode.AUTO)
     assert dec_err is not None
-    assert dec_err.complexity == ComplexityClass.WORKER_THINK
+    assert dec_err.complexity in (ComplexityClass.STANDARD, ComplexityClass.DEEP)
     assert dec_err.thinking_enabled is True
 
-    # 4. Tool output pulito -> STANDARD, thinking OFF
+    # 4. Tool output pulito -> STANDARD, budget finito (1024)
     req_clean = ChatCompletionRequest(
         model="sysrouter/auto",
         messages=[
@@ -158,7 +173,8 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     obs_clean = sessions.observe_turn(req_clean.messages, explicit_session_id="s-clean")
     dec_clean = evaluate_tier0(req_clean, cfg, obs_clean, thinking_override=ThinkingOverrideMode.AUTO)
     assert dec_clean is not None
-    assert dec_clean.thinking_enabled is False
+    assert dec_clean.complexity == ComplexityClass.STANDARD
+    assert dec_clean.thinking_budget_tokens == 1024
 
     # 5. Override per-messaggio @deep e @fast in AUTO
     req_deep = ChatCompletionRequest(
@@ -166,18 +182,19 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
         messages=[{"role": "user", "content": "@deep controlla questo"}],
     )
     dec_deep = evaluate_tier0(req_deep, cfg, sessions.observe_turn(req_deep.messages, "s-deep"))
-    assert dec_deep is not None and dec_deep.thinking_enabled is True
+    assert dec_deep is not None and dec_deep.thinking_enabled is True and dec_deep.thinking_budget_tokens == -1
 
     req_fast = ChatCompletionRequest(
         model="sysrouter/auto",
         messages=[{"role": "user", "content": "@fast fai il refactor"}],
     )
     dec_fast = evaluate_tier0(req_fast, cfg, sessions.observe_turn(req_fast.messages, "s-fast"))
-    assert dec_fast is not None and dec_fast.thinking_enabled is False
+    assert dec_fast is not None and dec_fast.thinking_enabled is False and dec_fast.thinking_budget_tokens == 0
 
-    # 6. Toggle utente manuale: ON forza True anche su domanda semplice (ma MAI sui sidecar!)
-    dec_forced_on = evaluate_tier0(req_simple, cfg, obs, thinking_override=ThinkingOverrideMode.ON)
+    # 6. Toggle utente manuale: ON forza True e budget != 0 anche su domanda triviale (ma MAI sui sidecar!)
+    dec_forced_on = evaluate_tier0(req_trivial, cfg, obs_triv, thinking_override=ThinkingOverrideMode.ON)
     assert dec_forced_on is not None and dec_forced_on.thinking_enabled is True
+    assert dec_forced_on.thinking_budget_tokens != 0
 
     req_sidecar = ChatCompletionRequest(
         model="sysrouter/auto",
@@ -193,17 +210,21 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     assert dec_sidecar is not None
     assert dec_sidecar.source == RoutingSource.SIDECAR_BYPASS
     assert dec_sidecar.thinking_enabled is False
+    assert dec_sidecar.thinking_budget_tokens == 0
 
-    # 7. Toggle utente manuale: OFF forza False sui turni normali/keyword/errori,
+    # 7. Toggle utente manuale: OFF forza False e budget=0 sui turni normali/keyword/errori,
     # mentre i comandi per-messaggio (@deep/@fast o alias) hanno precedenza sul toggle globale
     dec_forced_off_kw = evaluate_tier0(req_kw, cfg, obs_kw, thinking_override=ThinkingOverrideMode.OFF)
     assert dec_forced_off_kw is not None and dec_forced_off_kw.thinking_enabled is False
+    assert dec_forced_off_kw.thinking_budget_tokens == 0
 
     dec_deep_in_off = evaluate_tier0(req_deep, cfg, obs, thinking_override=ThinkingOverrideMode.OFF)
     assert dec_deep_in_off is not None and dec_deep_in_off.thinking_enabled is True
+    assert dec_deep_in_off.thinking_budget_tokens == -1
 
     dec_fast_in_on = evaluate_tier0(req_fast, cfg, obs, thinking_override=ThinkingOverrideMode.ON)
     assert dec_fast_in_on is not None and dec_fast_in_on.thinking_enabled is False
+    assert dec_fast_in_on.thinking_budget_tokens == 0
 
 
 def test_strip_think_text_and_sse_split_chunks() -> None:

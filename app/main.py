@@ -22,11 +22,12 @@ from app.config import (
     ThinkingOverrideMode,
 )
 from app.router.consult import ArchitectConsultant
-from app.router.heuristics import apply_thinking_override, evaluate_tier0
+from app.router.heuristics import apply_output_budget, apply_thinking_override, evaluate_tier0
 from app.router.inspector import is_sidecar_request
 from app.router.pruner import MonotonicContextPruner
 from app.router.system1 import System1Classifier
 from app.router.tool_trimmer import CacheSafeToolTrimmer
+from app.router.unified_rules import evaluate_unified_rules, extract_probe_context
 from app.schemas import (
     ChatCompletionRequest,
     ExecutionMode,
@@ -137,6 +138,8 @@ async def lifespan(_: FastAPI):
     if TierName.WORKER_FAST in cfg.tiers:
         await residency.ensure_ollama_worker_context(cfg.tiers[TierName.WORKER_FAST])
     await residency.warmup_system1(cfg.system1)
+    if cfg.system1.enabled and cfg.system1.engine == System1Engine.LAYA:
+        await system1.warmup(cfg.system1)
 
     logger.info(
         "Sistema One attivo su http://%s:%d/v1 | config=%s | s1=%s | shadow_mode=%s | tool_trim=%s",
@@ -164,6 +167,7 @@ _last_activity_ts: float = time.monotonic()
 async def health() -> dict[str, Any]:
     cfg = cfg_manager.current
     res_status = await residency.health_check(cfg)
+    s1_status = system1.get_status(enabled=cfg.system1.enabled)
     return {
         "status": "ok",
         "config_path": str(cfg_manager.path),
@@ -171,10 +175,12 @@ async def health() -> dict[str, Any]:
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
         "system1_enabled": cfg.system1.enabled,
+        "thinking_budget_enabled": cfg.thinking_budget.enabled,
         "tool_trimming_enabled": cfg.tool_trimming.enabled,
         "output_budget_enabled": cfg.output_budget.enabled,
         "thinking_override": live_ring.get_thinking_override(),
         "sessions": sessions.snapshot_stats(),
+        **s1_status,
         **res_status,
     }
 
@@ -189,6 +195,97 @@ async def list_models() -> dict[str, Any]:
     }
 
 
+async def _resolve_ambiguous_decision(
+    req: ChatCompletionRequest,
+    cfg: Any,
+    obs: Any,
+    probe_ctx: Any,
+):
+    if cfg.routing_mode != RoutingMode.UNIFIED:
+        return await system1.classify(req, cfg, obs=obs, probe_ctx=probe_ctx)
+
+    baseline_dec = apply_output_budget(
+        evaluate_unified_rules(req, obs, probe_ctx, cfg),
+        cfg.output_budget,
+        cfg.thinking_budget,
+    )
+    s1_dec = await system1.classify(req, cfg, obs=obs, probe_ctx=probe_ctx)
+    if not cfg.shadow_mode:
+        s1_dec.baseline_effort = baseline_dec.complexity.value
+        return s1_dec
+
+    # Vero Shadow Mode in UNIFIED: esegue la baseline Fase 1 senza alterare il budget,
+    # registrando predizione, latenza, backend e punteggi/logit grezzi di Laya.
+    baseline_dec.shadow_active = True
+    baseline_dec.shadow_effort = s1_dec.complexity.value
+    baseline_dec.system1_backend = s1_dec.system1_backend
+    baseline_dec.system1_latency_ms = s1_dec.system1_latency_ms
+    baseline_dec.system1_scores = s1_dec.system1_scores
+    baseline_dec.abstained = s1_dec.abstained
+    baseline_dec.p_architect = s1_dec.p_architect
+    baseline_dec.reason = f"{baseline_dec.reason} | shadow_s1={s1_dec.complexity.value}({s1_dec.system1_backend})"
+    return baseline_dec
+
+
+def _apply_session_and_mode_policies(decision: Any, cfg: Any, session_key: str) -> None:
+    if cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers:
+        decision.executed_tier = TierName.WORKER_FAST
+        decision.mode = ExecutionMode.DIRECT
+        if decision.decided_tier == TierName.ARCHITECT_MOE:
+            decision.decided_tier = TierName.WORKER_FAST
+        return
+    if cfg.shadow_mode and decision.source != RoutingSource.MANUAL_OVERRIDE:
+        decision.shadow_active = True
+        decision.executed_tier = TierName.WORKER_FAST
+        decision.mode = ExecutionMode.DIRECT
+        return
+    if decision.mode == ExecutionMode.DIRECT and decision.executed_tier == TierName.ARCHITECT_MOE:
+        sessions.set_sticky_tier(session_key, TierName.ARCHITECT_MOE)
+    elif decision.source == RoutingSource.MANUAL_OVERRIDE and decision.executed_tier == TierName.WORKER_FAST:
+        sessions.set_sticky_tier(session_key, TierName.WORKER_FAST)
+
+
+async def _route_regular_turn(
+    req: ChatCompletionRequest,
+    cfg: Any,
+    request_id: str,
+    prompt_tokens: int,
+    x_session_id: str | None,
+    thinking_override: str,
+) -> tuple[str, bool, Any, str | None]:
+    obs = sessions.observe_turn(req.messages, explicit_session_id=x_session_id)
+    obs_had_error = obs.latest_error_sig is not None
+    if not obs.is_retry and obs.prev_request_id:
+        await telemetry.label_previous_turn(
+            obs.prev_request_id,
+            had_error=obs_had_error,
+            repeated_error=obs.repeated_prev_error,
+        )
+
+    ctx_limit = _resolve_context_limit(cfg)
+    probe_ctx = extract_probe_context(req, obs, prompt_tokens_est=prompt_tokens, ctx_limit=ctx_limit)
+    decision = evaluate_tier0(req, cfg, obs, probe_ctx=probe_ctx, thinking_override=thinking_override)
+    if decision is None:
+        decision = await _resolve_ambiguous_decision(req, cfg, obs, probe_ctx)
+        decision = apply_thinking_override(decision, thinking_override, cfg.thinking_budget)
+    elif cfg.routing_mode == RoutingMode.UNIFIED and decision.is_manual_override and decision.gold_label:
+        # Registra cosa avrebbe deciso la baseline Fase 1 sul testo senza tag per confronto diretto con la Gold Label
+        decision.baseline_effort = evaluate_unified_rules(req, obs, probe_ctx, cfg).complexity.value
+
+    decision.tool_profile = tool_trimmer.resolve_effective_profile(
+        requested_profile=decision.tool_profile,
+        locked_profile=obs.locked_tool_profile,
+        messages=req.messages,
+        cfg=cfg.tool_trimming,
+    )
+    sessions.lock_tool_profile(obs.session_key, decision.tool_profile)
+    _apply_session_and_mode_policies(decision, cfg, obs.session_key)
+    sessions.record_effort(obs.session_key, decision.complexity.value)
+    sessions.record_request_id(obs.session_key, request_id)
+    probe_snippet = system1.build_probe(req, ctx=probe_ctx) if cfg.store_probe_for_training else None
+    return obs.session_key, obs_had_error, decision, probe_snippet
+
+
 @app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
@@ -201,12 +298,9 @@ async def chat_completions(
     prompt_tokens = estimate_conversation_tokens(req.messages) + estimate_tools_tokens(req.tools)
     current_thinking_override = live_ring.get_thinking_override()
 
-    # Richieste sidecar bypassano session store e labeling retroattivo
     sidecar = is_sidecar_request(req)
-    probe_snippet: str | None = None
     if sidecar:
-        session_key = "sidecar"
-        obs_had_error = False
+        session_key, obs_had_error, probe_snippet = "sidecar", False, None
         decision = evaluate_tier0(
             req,
             cfg,
@@ -215,71 +309,30 @@ async def chat_completions(
         )
         assert decision is not None
     else:
-        obs = sessions.observe_turn(req.messages, explicit_session_id=x_session_id)
-        session_key = obs.session_key
-        obs_had_error = obs.latest_error_sig is not None
-
-        # Etichetta retroattivamente il turno precedente su SQLite
-        if not obs.is_retry and obs.prev_request_id:
-            await telemetry.label_previous_turn(
-                obs.prev_request_id,
-                had_error=obs_had_error,
-                repeated_error=obs.repeated_prev_error,
-            )
-
-        decision = evaluate_tier0(req, cfg, obs, thinking_override=current_thinking_override)
-        if decision is None:
-            decision = await system1.classify(req, cfg, obs=obs)
-            decision = apply_thinking_override(decision, current_thinking_override)
-
-        # Risoluzione cache-safe del profilo tool (evita flip-flop mid-session che rompono la KV cache)
-        decision.tool_profile = tool_trimmer.resolve_effective_profile(
-            requested_profile=decision.tool_profile,
-            locked_profile=obs.locked_tool_profile,
-            messages=req.messages,
-            cfg=cfg.tool_trimming,
+        session_key, obs_had_error, decision, probe_snippet = await _route_regular_turn(
+            req,
+            cfg,
+            request_id,
+            prompt_tokens,
+            x_session_id,
+            current_thinking_override,
         )
-        sessions.lock_tool_profile(session_key, decision.tool_profile)
-
-        if cfg.store_probe_for_training:
-            probe_snippet = system1.build_probe(req)
-
-        # Modalità unified: sempre WORKER_FAST + DIRECT (nessun architect_moe, nessun consulto)
-        if cfg.routing_mode == RoutingMode.UNIFIED or TierName.ARCHITECT_MOE not in cfg.tiers:
-            decision.executed_tier = TierName.WORKER_FAST
-            decision.mode = ExecutionMode.DIRECT
-            if decision.decided_tier == TierName.ARCHITECT_MOE:
-                decision.decided_tier = TierName.WORKER_FAST
-        # Shadow mode: registra la decisione reale ma forza l'esecuzione su worker_fast (salvo override manuali)
-        elif cfg.shadow_mode and decision.source != RoutingSource.MANUAL_OVERRIDE:
-            decision.shadow_active = True
-            decision.executed_tier = TierName.WORKER_FAST
-            decision.mode = ExecutionMode.DIRECT
-        else:
-            # Aggiorna il tier sticky della sessione solo su esecuzione diretta (non su consulto)
-            if decision.mode == ExecutionMode.DIRECT and decision.executed_tier == TierName.ARCHITECT_MOE:
-                sessions.set_sticky_tier(session_key, TierName.ARCHITECT_MOE)
-            elif decision.source == RoutingSource.MANUAL_OVERRIDE and decision.executed_tier == TierName.WORKER_FAST:
-                sessions.set_sticky_tier(session_key, TierName.WORKER_FAST)
-
-        sessions.record_request_id(session_key, request_id)
 
     logger.info(
-        "REQ=%s | dec=%-13s exec=%-13s mode=%-19s cmp=%-12s tools=%-4s think=%-5s src=%-22s | %.1fms | %s",
+        "REQ=%s | dec=%-13s exec=%-13s mode=%-19s cmp=%-12s budget=%-5s s1=%-14s src=%-22s | %.1fms | %s",
         request_id[:8],
         decision.decided_tier.value,
         decision.executed_tier.value,
         decision.mode.value,
         decision.complexity.value,
-        decision.tool_profile.value,
-        str(decision.thinking_enabled).lower(),
+        str(decision.thinking_budget_tokens if decision.thinking_budget_tokens is not None else "def"),
+        decision.system1_backend or "none",
         decision.source.value,
         decision.router_latency_ms,
         decision.reason,
     )
 
     consult_cb = (lambda ok: sessions.record_consult_outcome(session_key, ok)) if not sidecar else None
-
     try:
         return await proxy.execute(
             request_id=request_id,
@@ -311,6 +364,7 @@ async def get_calibration() -> dict[str, Any]:
         "resident_tier": residency.resident_tier.value if residency.resident_tier else None,
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
+        **system1.get_status(enabled=cfg.system1.enabled),
         "sessions": sessions.snapshot_stats(),
         **report,
     }
@@ -334,7 +388,6 @@ async def reload_config() -> dict[str, Any]:
     live_ring.set_context_limit(_resolve_context_limit(new_cfg))
     live_ring.set_thinking_override(new_cfg.output_budget.thinking_override.value)
 
-    # Bug 9 fix: scarica il vecchio modello Ollama di System 1 se era Ollama ed è cambiato/disabilitato
     if (
         old_cfg.system1.enabled
         and old_cfg.system1.engine == System1Engine.OLLAMA_LOGPROBS
@@ -350,6 +403,8 @@ async def reload_config() -> dict[str, Any]:
         await residency.ensure_ollama_worker_context(new_cfg.tiers[TierName.WORKER_FAST])
     if new_cfg.system1.enabled:
         await residency.warmup_system1(new_cfg.system1)
+        if new_cfg.system1.engine == System1Engine.LAYA:
+            await system1.warmup(new_cfg.system1)
 
     return {
         "status": "reloaded",
@@ -359,6 +414,7 @@ async def reload_config() -> dict[str, Any]:
         "system1_engine": new_cfg.system1.engine.value,
         "system1_checkpoint": new_cfg.system1.laya_checkpoint_path,
         "thinking_override": live_ring.get_thinking_override(),
+        **system1.get_status(enabled=new_cfg.system1.enabled),
         "worker": new_cfg.tiers[TierName.WORKER_FAST].effective_model,
     }
 

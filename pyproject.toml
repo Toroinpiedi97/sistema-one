@@ -18,7 +18,7 @@ dev = [
     "pytest-asyncio>=0.24.0",
 ]
 laya = [
-    "laya>=0.5.0",
+    "laya==0.5.12",
 ]
 hf = [
     "huggingface-hub>=1.0.0",
@@ -32,3 +32,6 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "laya: integration tests requiring real laya==0.5.12 package",
+]

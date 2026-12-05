@@ -78,28 +78,37 @@ class System1Config(BaseModel):
     model: str = "qwen3.5:0.8b"
     laya_endpoint: str | None = None
     laya_model: str = "convaiinnovations/laya"
-    laya_variant: str = "multilingual"
+    laya_variant: str | None = None
+    laya_subfolder: str = "multilingual"
     laya_checkpoint_path: str | None = "models/laya_router"
+    laya_calibration_path: str | None = "models/laya_calibration.json"
+    laya_warmup_on_start: bool = True
     laya_device: str = "cpu"
     laya_cpu_threads: int = 8
     bootstrap_seeds_path: str = "seeds/laya_bootstrap_it_en.jsonl"
-    retrain_min_labeled_samples: int = 100
+    retrain_min_labeled_samples: int = 300
     timeout_s: float = 3.0
     keep_alive: int | str = -1
     num_gpu: int = 0
     num_ctx: int = 2048
-    # Policy a 3 zone Anti-Swap VRAM:
-    # P < worker_direct_max_prob -> Worker diretto (thinking OFF)
-    # worker_direct_max_prob <= P < architect_prob_threshold (o abstain) -> Worker + thinking breve (0 VRAM swap!)
-    # P >= architect_prob_threshold -> Consulto MoE prima (o Architect sticky se consulto già usato)
+    # Policy a 3 zone Anti-Swap VRAM (dual_tier) e Safe Bump (unified):
     worker_direct_max_prob: float = 0.50
     architect_prob_threshold: float = 0.75
     abstain_margin: float = 0.12
+    error_severity_threshold: float = 0.65
+    temperature_effort: float = 1.0
+    temperature_error_severity: float = 1.0
     consult_before_escalate: bool = True
     max_consults_before_escalate: int = 1
     trivial_prob_threshold: float = 0.65
     tool_trim_prob_threshold: float = 0.65
     aggressive_prune_prob_threshold: float = 0.70
+
+    @model_validator(mode="after")
+    def _sync_legacy_variant(self) -> System1Config:
+        if self.laya_variant and self.laya_subfolder == "multilingual":
+            self.laya_subfolder = self.laya_variant
+        return self
 
 
 class ToolTrimmingConfig(BaseModel):
@@ -136,6 +145,7 @@ class ThinkingOverrideMode(StrEnum):
 class OutputBudgetConfig(BaseModel):
     """Profilo adattivo a 3 livelli (+ worker_think) per max_tokens e thinking budget."""
     enabled: bool = True
+    apply_max_tokens_cap: bool = True
     trivial_max_tokens: int | None = 768
     standard_max_tokens: int | None = 2048
     worker_think_max_tokens: int | None = 3072
@@ -146,6 +156,26 @@ class OutputBudgetConfig(BaseModel):
     deep_thinking: bool = True
     thinking_override: ThinkingOverrideMode = ThinkingOverrideMode.AUTO
     strip_stray_think_when_disabled: bool = True
+
+
+class ThinkingBudgetConfig(BaseModel):
+    """Controllo cache-safe lato sampler per llama-server via thinking_budget_tokens (0 / N / -1)."""
+    enabled: bool = False
+    trivial_tokens: int = Field(default=0, ge=-1)
+    standard_tokens: int = Field(default=1024, ge=-1)
+    deep_tokens: int = Field(default=-1, ge=-1)
+
+
+class UnifiedRulesConfig(BaseModel):
+    """Regole deterministiche Fase 1 per routing 3-livelli in RoutingMode.UNIFIED (baseline da battere)."""
+    enabled: bool = True
+    trivial_max_chars: int = Field(default=180, ge=20)
+    deep_min_chars: int = Field(default=700, ge=100)
+    deep_min_files: int = Field(default=3, ge=1)
+    deep_min_code_blocks: int = Field(default=2, ge=1)
+    deep_min_err_streak: int = Field(default=2, ge=1)
+    overrouted_min_thinking_tokens: int = Field(default=1000, ge=100)
+    overrouted_max_output_tokens: int = Field(default=150, ge=10)
 
 
 class ResidencyConfig(BaseModel):
@@ -309,6 +339,8 @@ class RouterConfig(BaseModel):
     system1: System1Config = Field(default_factory=System1Config)
     tool_trimming: ToolTrimmingConfig = Field(default_factory=ToolTrimmingConfig)
     output_budget: OutputBudgetConfig = Field(default_factory=OutputBudgetConfig)
+    thinking_budget: ThinkingBudgetConfig = Field(default_factory=ThinkingBudgetConfig)
+    unified_rules: UnifiedRulesConfig = Field(default_factory=UnifiedRulesConfig)
     optimizer: OptimizerConfig = Field(default_factory=OptimizerConfig)
     residency: ResidencyConfig = Field(default_factory=ResidencyConfig)
     session: SessionConfig = Field(default_factory=SessionConfig)

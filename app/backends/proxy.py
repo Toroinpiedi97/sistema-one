@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
+import math
 import re
 import time
 from collections.abc import AsyncIterator, Callable
@@ -19,6 +21,7 @@ from app.config import BackendKind, RouterConfig, RoutingMode, ThinkingParamMode
 from app.router.consult import ArchitectConsultant
 from app.router.pruner import MonotonicContextPruner
 from app.router.tool_trimmer import CacheSafeToolTrimmer
+from app.router.unified_rules import compute_likely_overrouted
 from app.schemas import (
     ChatCompletionRequest,
     ComplexityClass,
@@ -260,49 +263,164 @@ def _extract_predicted_tokens(data: dict[str, Any]) -> int | None:
     return None
 
 
-def _extract_timings_from_sse_tail(tail_bytes: bytes) -> tuple[int | None, int | None, float | None]:
-    """Scandisce la coda degli ultimi chunk SSE per estrarre i timings finali di llama-server."""
-    if not tail_bytes:
-        return None, None, None
-    text = tail_bytes.decode("utf-8", errors="ignore")
-    for line in reversed(text.splitlines()):
+def _extract_usage_tokens(obj: dict[str, Any]) -> tuple[int | None, int | None]:
+    """Estrae (reasoning_tokens, completion_tokens) dal blocco usage OpenAI/llama-server."""
+    usage = obj.get("usage")
+    if not isinstance(usage, dict):
+        return None, None
+    comp = usage.get("completion_tokens")
+    comp_n = int(comp) if isinstance(comp, (int, float)) and not isinstance(comp, bool) else None
+    details = usage.get("completion_tokens_details")
+    reason_n: int | None = None
+    if isinstance(details, dict):
+        raw_r = details.get("reasoning_tokens")
+        if isinstance(raw_r, (int, float)) and not isinstance(raw_r, bool):
+            reason_n = int(raw_r)
+    return reason_n, comp_n
+
+
+def _resolve_token_counts(
+    reason_n: int | None,
+    comp_n: int | None,
+    reasoning_chars: int,
+    content_chars: int,
+    had_tool_calls: bool,
+) -> tuple[int | None, int | None]:
+    """Evita di sottrarre stime in caratteri da contatori reali quando reasoning_tokens non è esplicito."""
+    if reason_n is not None:
+        thinking = reason_n
+        output = max(0, comp_n - reason_n) if comp_n is not None else (math.ceil(content_chars / 3.6) if content_chars > 0 else 0)
+        return thinking, output
+
+    thinking = math.ceil(reasoning_chars / 3.6) if reasoning_chars > 0 else (0 if (comp_n is not None or content_chars > 0) else None)
+    if content_chars > 0:
+        output = math.ceil(content_chars / 3.6)
+    elif comp_n is not None and reasoning_chars == 0:
+        output = comp_n
+    else:
+        output = 0 if had_tool_calls else None
+    return thinking, output
+
+
+def _extract_completion_metrics(body: dict[str, Any]) -> tuple[int | None, int | None, bool]:
+    """Estrae (thinking_tokens, output_tokens, had_tool_calls) da una risposta non-streaming."""
+    had_tool_calls = False
+    reasoning_chars = 0
+    content_chars = 0
+    for ch in body.get("choices") or []:
+        if not isinstance(ch, dict):
+            continue
+        msg = ch.get("message")
+        if not isinstance(msg, dict):
+            continue
+        if msg.get("tool_calls") or msg.get("function_call"):
+            had_tool_calls = True
+        r_txt = msg.get("reasoning_content") or msg.get("reasoning") or ""
+        c_txt = msg.get("content") or ""
+        if isinstance(r_txt, str):
+            reasoning_chars += len(r_txt)
+        if isinstance(c_txt, str):
+            content_chars += len(c_txt)
+
+    reason_n, comp_n = _extract_usage_tokens(body)
+    thinking, output = _resolve_token_counts(reason_n, comp_n, reasoning_chars, content_chars, had_tool_calls)
+    return thinking, output, had_tool_calls
+
+
+class StreamMetricsAccumulator:
+    """Raccoglie metriche thinking/output/tool_calls/timings/predicted_n da uno stream SSE con UTF-8 incrementale."""
+
+    _MAX_BUF_CHARS = 65536
+
+    def __init__(self) -> None:
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
+        self._buf = ""
+        self.prompt_n: int | None = None
+        self.cache_n: int | None = None
+        self.predicted_n: int | None = None
+        self.decode_tps: float | None = None
+        self._usage_reasoning: int | None = None
+        self._usage_completion: int | None = None
+        self._reasoning_chars = 0
+        self._content_chars = 0
+        self.had_tool_calls = False
+
+    def feed(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self._buf += self._decoder.decode(chunk, final=False)
+        lines = self._buf.splitlines(keepends=True)
+        if lines and not lines[-1].endswith(("\n", "\r")):
+            tail = lines.pop()
+            self._buf = tail[-self._MAX_BUF_CHARS :] if len(tail) > self._MAX_BUF_CHARS else tail
+        else:
+            self._buf = ""
+        for line in lines:
+            self._process_line(line)
+
+    def _process_line(self, line: str) -> None:
         stripped = line.strip()
         if not stripped.startswith("data:"):
-            continue
+            return
         payload_str = stripped[5:].strip()
         if not payload_str or payload_str == "[DONE]":
-            continue
+            return
         try:
             obj = json.loads(payload_str)
         except Exception:
-            continue
-        if isinstance(obj, dict):
-            prompt_n, cache_n, decode_tps = _extract_llama_timings(obj)
-            if prompt_n is not None or cache_n is not None or decode_tps is not None:
-                return prompt_n, cache_n, decode_tps
-    return None, None, None
+            return
+        if not isinstance(obj, dict):
+            return
+        p_n, c_n, tps = _extract_llama_timings(obj)
+        if p_n is not None:
+            self.prompt_n = p_n
+        if c_n is not None:
+            self.cache_n = c_n
+        if tps is not None:
+            self.decode_tps = tps
+        pred_n = _extract_predicted_tokens(obj)
+        if pred_n is not None:
+            self.predicted_n = pred_n
+        r_tok, comp_tok = _extract_usage_tokens(obj)
+        if r_tok is not None:
+            self._usage_reasoning = r_tok
+        if comp_tok is not None:
+            self._usage_completion = comp_tok
+        for ch in obj.get("choices") or []:
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta")
+            if not isinstance(delta, dict):
+                continue
+            if delta.get("tool_calls") or delta.get("function_call"):
+                self.had_tool_calls = True
+            r_txt = delta.get("reasoning_content") or delta.get("reasoning")
+            if isinstance(r_txt, str):
+                self._reasoning_chars += len(r_txt)
+            c_txt = delta.get("content")
+            if isinstance(c_txt, str):
+                self._content_chars += len(c_txt)
 
-
-def _extract_predicted_from_sse_tail(tail_bytes: bytes) -> int | None:
-    if not tail_bytes:
-        return None
-    text = tail_bytes.decode("utf-8", errors="ignore")
-    for line in reversed(text.splitlines()):
-        stripped = line.strip()
-        if not stripped.startswith("data:"):
-            continue
-        payload_str = stripped[5:].strip()
-        if not payload_str or payload_str == "[DONE]":
-            continue
-        try:
-            obj = json.loads(payload_str)
-        except Exception:
-            continue
-        if isinstance(obj, dict):
-            pred = _extract_predicted_tokens(obj)
-            if pred is not None:
-                return pred
-    return None
+    def finalize(self) -> tuple[int | None, int | None, float | None, int | None, int | None, bool]:
+        self._buf += self._decoder.decode(b"", final=True)
+        if self._buf:
+            self._process_line(self._buf)
+            self._buf = ""
+        thinking, output = _resolve_token_counts(
+            self._usage_reasoning,
+            self._usage_completion,
+            self._reasoning_chars,
+            self._content_chars,
+            self.had_tool_calls,
+        )
+        return (
+            self.prompt_n,
+            self.cache_n,
+            self.decode_tps,
+            thinking,
+            output,
+            self.had_tool_calls,
+        )
 
 
 def diagnose_low_tps(
@@ -438,6 +556,7 @@ class InferenceProxy:
     ) -> dict[str, str]:
         ctx_limit = self._context_limit(tier_cfg)
         ctx_est_pct = round(min(999.9, (max(0, prompt_tokens_est) / max(1, ctx_limit)) * 100.0), 1)
+        budget_hdr = str(decision.thinking_budget_tokens) if decision.thinking_budget_tokens is not None else "default"
         return {
             "X-SysRouter-Request-Id": sanitize_header_value(request_id, 64),
             "X-SysRouter-Decided-Tier": decision.decided_tier.value,
@@ -446,12 +565,15 @@ class InferenceProxy:
             "X-SysRouter-Model": sanitize_header_value(tier_cfg.effective_model, 80),
             "X-SysRouter-Source": decision.source.value,
             "X-SysRouter-Shadow": str(decision.shadow_active).lower(),
+            "X-SysRouter-Shadow-Effort": sanitize_header_value(decision.shadow_effort or "na", 32),
+            "X-SysRouter-S1-Backend": sanitize_header_value(decision.system1_backend or "none", 32),
             "X-SysRouter-P-Arch": f"{decision.p_architect:.3f}" if decision.p_architect is not None else "na",
             "X-SysRouter-Complexity": decision.complexity.value,
             "X-SysRouter-Tool-Profile": decision.tool_profile.value,
             "X-SysRouter-Saved-Tool-Tokens": str(decision.saved_tool_tokens),
             "X-SysRouter-Pruning-Level": decision.pruning_level.value,
             "X-SysRouter-Thinking": str(decision.thinking_enabled).lower(),
+            "X-SysRouter-Thinking-Budget": budget_hdr,
             "X-SysRouter-Context-Est-Pct": f"{ctx_est_pct:.1f}",
             "X-SysRouter-Max-Tokens-Cap": str(decision.max_tokens_cap or "none"),
             "X-SysRouter-Abstained": str(decision.abstained).lower(),
@@ -469,7 +591,7 @@ class InferenceProxy:
         decision: RouteDecision,
         tier_cfg: TierConfig,
     ) -> bool:
-        """Applica cap adattivo max_tokens e controllo thinking. Restituisce True se ha iniettato chat_template_kwargs."""
+        """Applica budget cache-safe lato sampler (thinking_budget_tokens), cap max_tokens e controllo thinking."""
         injected_ctk = False
         if decision.max_tokens_cap is not None:
             existing = payload.get("max_tokens")
@@ -477,6 +599,10 @@ class InferenceProxy:
                 payload["max_tokens"] = min(existing, decision.max_tokens_cap)
             else:
                 payload["max_tokens"] = decision.max_tokens_cap
+
+        # Leva cache-safe lato sampler per llama-server (non altera il prompt renderizzato né prefix cache)
+        if tier_cfg.backend == BackendKind.LLAMA_CPP and decision.thinking_budget_tokens is not None:
+            payload["thinking_budget_tokens"] = decision.thinking_budget_tokens
 
         if tier_cfg.thinking_param_mode == ThinkingParamMode.OLLAMA_THINK:
             payload["think"] = decision.thinking_enabled
@@ -509,7 +635,7 @@ class InferenceProxy:
         probe_snippet: str | None = None,
         on_consult_outcome: Callable[[bool], None] | None = None,
     ) -> StreamingResponse | JSONResponse:
-        # 1. Potatura monotona prefix-cache safe (livello deciso da Laya)
+        # 1. Potatura monotona prefix-cache safe (OFF nei profili unified / Qwen4)
         messages, pruned_tokens = self._pruner.apply(
             session_key,
             req.messages,
@@ -518,7 +644,7 @@ class InferenceProxy:
         )
         decision.pruned_tokens = pruned_tokens
 
-        # 2. Taglio cache-safe degli schemi Tool (risparmia 3-8k token in input)
+        # 2. Taglio cache-safe degli schemi Tool
         trimmed_tools, saved_tool_tokens = self._tool_trimmer.apply(
             req.tools,
             decision.tool_profile,
@@ -526,7 +652,7 @@ class InferenceProxy:
         )
         decision.saved_tool_tokens = saved_tool_tokens
 
-        # 3. Modalità Consulto (solo in dual_tier e non in shadow mode): breve giro su MoE -> iniezione su worker
+        # 3. Modalità Consulto (solo in dual_tier e non in shadow mode)
         if (
             cfg.routing_mode == RoutingMode.DUAL_TIER
             and decision.mode == ExecutionMode.CONSULT_THEN_WORKER
@@ -729,7 +855,7 @@ class InferenceProxy:
 
             ttft_ms: float | None = None
             outcome = "ok"
-            tail_buf = bytearray()
+            stream_metrics = StreamMetricsAccumulator()
             finalized = False
             sse_filter = _ThinkSSEFilter() if strip_stray_think else None
 
@@ -750,9 +876,15 @@ class InferenceProxy:
                         finally:
                             await stack.aclose()
                         total_ms = (time.perf_counter() - t_start) * 1000
-                        tail_bytes = bytes(tail_buf)
-                        prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(tail_bytes)
-                        predicted_n = _extract_predicted_from_sse_tail(tail_bytes)
+                        (
+                            prompt_n,
+                            cache_n,
+                            decode_tps,
+                            thinking_tok,
+                            output_tok,
+                            had_tools,
+                        ) = stream_metrics.finalize()
+                        predicted_n = stream_metrics.predicted_n
                         cache_hit_ratio = await self._observe_tps(
                             request_id,
                             cfg,
@@ -764,6 +896,13 @@ class InferenceProxy:
                             is_sidecar=is_sidecar,
                             tier_cfg=tier_cfg,
                         )
+                        overrouted = compute_likely_overrouted(
+                            decision.complexity,
+                            had_tools,
+                            thinking_tok,
+                            output_tok,
+                            cfg.unified_rules,
+                        )
                         await self._telemetry.record_finish(
                             request_id,
                             outcome,
@@ -774,6 +913,10 @@ class InferenceProxy:
                             prompt_tokens_real=prompt_n,
                             cache_tokens=cache_n,
                             decode_tps=decode_tps,
+                            thinking_tokens=thinking_tok,
+                            output_tokens=output_tok,
+                            had_tool_calls=had_tools,
+                            likely_overrouted=overrouted,
                         )
                     finally:
                         _release_lifecycle(
@@ -793,9 +936,7 @@ class InferenceProxy:
                         if ttft_ms is None and chunk:
                             ttft_ms = (time.perf_counter() - t_start) * 1000
                         if chunk:
-                            tail_buf.extend(chunk)
-                            if len(tail_buf) > 8192:
-                                del tail_buf[:-8192]
+                            stream_metrics.feed(chunk)
                         if sse_filter is not None:
                             out_chunk = sse_filter.process_chunk(chunk)
                             if out_chunk:
@@ -812,7 +953,6 @@ class InferenceProxy:
                 except Exception as exc:
                     outcome = "stream_aborted"
                     logger.error("Stream interrotto a metà (%s): %s", tier.value, exc)
-                    # Bug 8 fix: emette un frame SSE di errore pulito invece di troncare silenziosamente
                     err_frame = json.dumps(
                         {"error": {"message": f"SysRouter stream interrupted: {exc}", "type": "upstream_stream_error"}}
                     )
@@ -859,11 +999,19 @@ class InferenceProxy:
             if resp.status_code >= 400:
                 raise UpstreamStatusError(resp.status_code, resp.text[:512])
             body = resp.json()
-            if strip_stray_think and isinstance(body, dict):
-                body = _strip_think_from_json_body(body)
             total_ms_ns = (time.perf_counter() - t_start) * 1000
             prompt_n_ns, cache_n_ns, decode_tps_ns = _extract_llama_timings(body)
             predicted_n_ns = _extract_predicted_tokens(body)
+            thinking_tok_ns, output_tok_ns, had_tools_ns = _extract_completion_metrics(body)
+            if strip_stray_think and isinstance(body, dict):
+                body = _strip_think_from_json_body(body)
+            overrouted_ns = compute_likely_overrouted(
+                decision.complexity,
+                had_tools_ns,
+                thinking_tok_ns,
+                output_tok_ns,
+                cfg.unified_rules,
+            )
             cache_hit_ns = await self._observe_tps(
                 request_id,
                 cfg,
@@ -894,6 +1042,10 @@ class InferenceProxy:
                 prompt_tokens_real=prompt_n_ns,
                 cache_tokens=cache_n_ns,
                 decode_tps=decode_tps_ns,
+                thinking_tokens=thinking_tok_ns,
+                output_tokens=output_tok_ns,
+                had_tool_calls=had_tools_ns,
+                likely_overrouted=overrouted_ns,
             )
             non_stream_outcome = "ok"
             return JSONResponse(content=body, headers=diag_headers)

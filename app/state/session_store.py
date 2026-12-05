@@ -25,6 +25,8 @@ class TurnObservation:
     total_consults: int = 0
     locked_tool_profile: ToolProfile | None = None
     demoted_now: bool = False
+    err_streak: int = 0
+    last_effort: str = "none"
 
 
 @dataclass
@@ -43,6 +45,7 @@ class SessionState:
     total_consults: int = 0
     consult_attempts: int = 0
     consult_successes: int = 0
+    last_effort: str = "none"
 
 
 class SessionStore:
@@ -148,6 +151,8 @@ class SessionStore:
                 sticky_tier=state.sticky_tier,
                 total_consults=state.total_consults,
                 locked_tool_profile=state.locked_tool_profile,
+                err_streak=max(state.same_error_streak, state.consecutive_error_turns),
+                last_effort=state.last_effort,
             )
 
         repeated_prev_error = bool(latest_error_sig and latest_error_sig == state.last_error_sig)
@@ -198,7 +203,15 @@ class SessionStore:
             total_consults=state.total_consults,
             locked_tool_profile=state.locked_tool_profile,
             demoted_now=demoted_now,
+            err_streak=max(state.same_error_streak, state.consecutive_error_turns),
+            last_effort=state.last_effort,
         )
+
+    def record_effort(self, session_key: str, effort: str) -> None:
+        """Memorizza l'ultimo effort eseguito per la sessione (usato nel probe header)."""
+        state = self._sessions.get(session_key)
+        if state:
+            state.last_effort = effort
 
     def set_sticky_tier(self, session_key: str, tier: TierName) -> None:
         state = self._sessions.get(session_key)

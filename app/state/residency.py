@@ -77,7 +77,7 @@ class ResidencyManager:
         if not s1.enabled:
             return
         if s1.engine == System1Engine.LAYA:
-            target = s1.laya_endpoint or f"in-process ({s1.laya_model})"
+            target = s1.laya_endpoint or f"in-process ({s1.laya_model}/{s1.laya_subfolder} on {s1.laya_device})"
             logger.info("System 1 configurato con motore Laya: %s", target)
             return
         try:

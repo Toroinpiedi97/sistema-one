@@ -54,6 +54,8 @@ base_args:
   - "--spec-type"
   - "none"
   - "--jinja"
+  - "--reasoning-budget-message"
+  - "OK, I have enough to answer now."
 
 # Griglia sicura per `omen tune` (Ryzen AI 9 + RTX 5070 Ti):
 # Guardrail #33673: MAI --spec-draft-n-max >= 2

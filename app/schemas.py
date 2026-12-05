@@ -28,6 +28,7 @@ class RoutingSource(StrEnum):
     CIRCUIT_BREAKER_CONSULT = "circuit_breaker_consult"
     CIRCUIT_BREAKER_ESCALATE = "circuit_breaker_escalate"
     HEURISTIC_FASTPATH = "heuristic_fastpath"
+    UNIFIED_RULES = "unified_rules"
     SYSTEM1_LOGPROB = "system1_logprob"
     SYSTEM1_LAYA = "system1_laya"
     SYSTEM1_FALLBACK_LOCAL = "system1_fallback_local"
@@ -71,8 +72,16 @@ class RouteDecision(BaseModel):
     tool_profile: ToolProfile = ToolProfile.FULL
     pruning_level: PruningLevel = PruningLevel.EPOCH_STANDARD
     thinking_enabled: bool = False
+    thinking_budget_tokens: int | None = None
     max_tokens_cap: int | None = None
     abstained: bool = False
+    is_manual_override: bool = False
+    gold_label: str | None = None
+    system1_backend: str | None = None
+    system1_latency_ms: float | None = None
+    system1_scores: dict[str, Any] | None = None
+    baseline_effort: str | None = None
+    shadow_effort: str | None = None
     pruned_tokens: int = 0
     saved_tool_tokens: int = 0
     consult_latency_ms: float = 0.0

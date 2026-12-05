@@ -4,7 +4,8 @@ from pathlib import Path
 
 import yaml
 
-from app.config import ConfigManager, RoutingMode
+from app.config import ConfigManager, RoutingMode, ThinkingParamMode
+from app.schemas import TierName
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -32,6 +33,9 @@ def test_all_model_presets_respect_safety_guardrails() -> None:
 
         base_args = [str(a) for a in data.get("base_args", [])]
         assert "--no-mmproj" in base_args, f"{preset_file.name}: --no-mmproj obbligatorio in base_args"
+        assert all("\n" not in a and "\r" not in a for a in base_args), (
+            f"{preset_file.name}: base_args non deve contenere newline letterali (Windows-safe)"
+        )
         _assert_no_unsafe_mtp(base_args, f"{preset_file.name}:base_args")
 
         variants = data.get("variants") or {}
@@ -76,7 +80,12 @@ def test_all_router_configs_valid_loopback_and_safe_defaults() -> None:
 
     omen_cfg = ConfigManager(_REPO_ROOT / "profiles/config.omen_qwen4.yaml").current
     assert omen_cfg.routing_mode == RoutingMode.UNIFIED
-    assert omen_cfg.store_probe_for_training is False
+    assert omen_cfg.store_probe_for_training is True
     assert omen_cfg.pruning.enabled is False
     assert omen_cfg.consult.enabled is False
+    assert omen_cfg.tool_trimming.enabled is False
+    assert omen_cfg.thinking_budget.enabled is True
+    assert omen_cfg.output_budget.enabled is False
+    assert omen_cfg.output_budget.apply_max_tokens_cap is False
+    assert omen_cfg.tiers[TierName.WORKER_FAST].thinking_param_mode == ThinkingParamMode.NONE
     assert omen_cfg.tps_alert_threshold >= 20.0

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import sqlite3
 import threading
@@ -17,6 +18,31 @@ _SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_GOOGLE]"),
     (re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
 ]
+
+_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("probe_snippet", "TEXT"),
+    ("complexity", "TEXT NOT NULL DEFAULT 'standard'"),
+    ("tool_profile", "TEXT NOT NULL DEFAULT 'full'"),
+    ("pruning_level", "TEXT NOT NULL DEFAULT 'epoch_standard'"),
+    ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
+    ("abstained", "INTEGER NOT NULL DEFAULT 0"),
+    ("saved_tool_tokens", "INTEGER NOT NULL DEFAULT 0"),
+    ("prompt_tokens_real", "INTEGER"),
+    ("cache_tokens", "INTEGER"),
+    ("decode_tps", "REAL"),
+    ("thinking_budget_tokens", "INTEGER"),
+    ("thinking_tokens", "INTEGER"),
+    ("output_tokens", "INTEGER"),
+    ("had_tool_calls", "INTEGER NOT NULL DEFAULT 0"),
+    ("likely_overrouted", "INTEGER NOT NULL DEFAULT 0"),
+    ("is_manual_override", "INTEGER NOT NULL DEFAULT 0"),
+    ("gold_label", "TEXT"),
+    ("system1_backend", "TEXT"),
+    ("system1_latency_ms", "REAL"),
+    ("system1_scores_json", "TEXT"),
+    ("baseline_effort", "TEXT"),
+    ("shadow_effort", "TEXT"),
+)
 
 
 def redact_secrets(text: str) -> str:
@@ -55,7 +81,15 @@ class TelemetryDB:
                     tool_profile TEXT NOT NULL DEFAULT 'full',
                     pruning_level TEXT NOT NULL DEFAULT 'epoch_standard',
                     thinking_enabled INTEGER NOT NULL DEFAULT 0,
+                    thinking_budget_tokens INTEGER,
                     abstained INTEGER NOT NULL DEFAULT 0,
+                    is_manual_override INTEGER NOT NULL DEFAULT 0,
+                    gold_label TEXT,
+                    system1_backend TEXT,
+                    system1_latency_ms REAL,
+                    system1_scores_json TEXT,
+                    baseline_effort TEXT,
+                    shadow_effort TEXT,
                     router_latency_ms REAL NOT NULL,
                     consult_latency_ms REAL NOT NULL,
                     ttft_ms REAL,
@@ -64,6 +98,10 @@ class TelemetryDB:
                     prompt_tokens_real INTEGER,
                     cache_tokens INTEGER,
                     decode_tps REAL,
+                    thinking_tokens INTEGER,
+                    output_tokens INTEGER,
+                    had_tool_calls INTEGER NOT NULL DEFAULT 0,
+                    likely_overrouted INTEGER NOT NULL DEFAULT 0,
                     pruned_tokens INTEGER NOT NULL,
                     saved_tool_tokens INTEGER NOT NULL DEFAULT 0,
                     vram_switched INTEGER NOT NULL,
@@ -77,29 +115,14 @@ class TelemetryDB:
                 );
                 """
             )
-            # Migrazioni leggere per database creati da versioni precedenti
             cols = {
                 row["name"]
                 for row in self._conn.execute("PRAGMA table_info(routing_events);").fetchall()
             }
-            migrations = [
-                ("probe_snippet", "TEXT"),
-                ("complexity", "TEXT NOT NULL DEFAULT 'standard'"),
-                ("tool_profile", "TEXT NOT NULL DEFAULT 'full'"),
-                ("pruning_level", "TEXT NOT NULL DEFAULT 'epoch_standard'"),
-                ("thinking_enabled", "INTEGER NOT NULL DEFAULT 0"),
-                ("abstained", "INTEGER NOT NULL DEFAULT 0"),
-                ("saved_tool_tokens", "INTEGER NOT NULL DEFAULT 0"),
-                ("prompt_tokens_real", "INTEGER"),
-                ("cache_tokens", "INTEGER"),
-                ("decode_tps", "REAL"),
-            ]
-            for col_name, col_def in migrations:
+            for col_name, col_def in _MIGRATIONS:
                 if col_name not in cols:
                     self._conn.execute(f"ALTER TABLE routing_events ADD COLUMN {col_name} {col_def};")
-            self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);"
-            )
+            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);")
             self._conn.commit()
 
     def _insert_sync(
@@ -111,17 +134,25 @@ class TelemetryDB:
         had_input_error: bool,
         probe_snippet: str | None = None,
     ) -> None:
-        safe_probe = redact_secrets(probe_snippet)[:1200] if probe_snippet else None
+        safe_probe = redact_secrets(probe_snippet)[:1400] if probe_snippet else None
+        scores_json = (
+            json.dumps(decision.system1_scores, ensure_ascii=False)
+            if decision.system1_scores is not None
+            else None
+        )
         with self._lock:
             self._conn.execute(
                 """
                 INSERT INTO routing_events (
                     request_id, ts, session_key, decided_tier, executed_tier, mode, source,
                     shadow_active, p_architect, complexity, tool_profile, pruning_level,
-                    thinking_enabled, abstained, router_latency_ms, consult_latency_ms,
+                    thinking_enabled, thinking_budget_tokens, abstained,
+                    is_manual_override, gold_label, system1_backend, system1_latency_ms,
+                    system1_scores_json, baseline_effort, shadow_effort,
+                    router_latency_ms, consult_latency_ms,
                     prompt_tokens_est, pruned_tokens, saved_tool_tokens, vram_switched,
                     had_input_error, reason, probe_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
@@ -137,7 +168,15 @@ class TelemetryDB:
                     decision.tool_profile.value,
                     decision.pruning_level.value,
                     int(decision.thinking_enabled),
+                    decision.thinking_budget_tokens,
                     int(decision.abstained),
+                    int(decision.is_manual_override),
+                    decision.gold_label,
+                    decision.system1_backend,
+                    round(decision.system1_latency_ms, 2) if decision.system1_latency_ms is not None else None,
+                    scores_json,
+                    decision.baseline_effort,
+                    decision.shadow_effort,
                     round(decision.router_latency_ms, 2),
                     round(decision.consult_latency_ms, 2),
                     prompt_tokens_est,
@@ -181,6 +220,10 @@ class TelemetryDB:
         prompt_tokens_real: int | None = None,
         cache_tokens: int | None = None,
         decode_tps: float | None = None,
+        thinking_tokens: int | None = None,
+        output_tokens: int | None = None,
+        had_tool_calls: bool = False,
+        likely_overrouted: bool = False,
     ) -> None:
         with self._lock:
             self._conn.execute(
@@ -188,7 +231,9 @@ class TelemetryDB:
                 UPDATE routing_events
                 SET outcome_status = ?, ttft_ms = ?, total_latency_ms = ?,
                     fallback_used = ?, executed_tier = ?,
-                    prompt_tokens_real = ?, cache_tokens = ?, decode_tps = ?
+                    prompt_tokens_real = ?, cache_tokens = ?, decode_tps = ?,
+                    thinking_tokens = ?, output_tokens = ?,
+                    had_tool_calls = ?, likely_overrouted = ?
                 WHERE request_id = ?
                 """,
                 (
@@ -200,6 +245,10 @@ class TelemetryDB:
                     prompt_tokens_real,
                     cache_tokens,
                     round(decode_tps, 2) if decode_tps is not None else None,
+                    thinking_tokens,
+                    output_tokens,
+                    int(had_tool_calls),
+                    int(likely_overrouted),
                     request_id,
                 ),
             )
@@ -216,6 +265,10 @@ class TelemetryDB:
         prompt_tokens_real: int | None = None,
         cache_tokens: int | None = None,
         decode_tps: float | None = None,
+        thinking_tokens: int | None = None,
+        output_tokens: int | None = None,
+        had_tool_calls: bool = False,
+        likely_overrouted: bool = False,
     ) -> None:
         await asyncio.to_thread(
             self._finish_sync,
@@ -228,6 +281,10 @@ class TelemetryDB:
             prompt_tokens_real,
             cache_tokens,
             decode_tps,
+            thinking_tokens,
+            output_tokens,
+            had_tool_calls,
+            likely_overrouted,
         )
 
     def _label_prev_sync(self, prev_request_id: str, had_error: bool, repeated_error: bool) -> None:
@@ -252,6 +309,38 @@ class TelemetryDB:
             return
         await asyncio.to_thread(self._label_prev_sync, prev_request_id, had_error, repeated_error)
 
+    def _query_system1_summary(self) -> dict[str, Any]:
+        backend_rows = self._conn.execute(
+            """
+            SELECT COALESCE(system1_backend, 'none') AS backend,
+                   COUNT(*) AS n,
+                   ROUND(AVG(system1_latency_ms), 1) AS avg_s1_ms
+            FROM routing_events
+            WHERE system1_backend IS NOT NULL
+            GROUP BY system1_backend
+            """
+        ).fetchall()
+        shadow_row = self._conn.execute(
+            """
+            SELECT
+                COALESCE(SUM(CASE WHEN shadow_active = 1 AND shadow_effort IS NOT NULL THEN 1 ELSE 0 END), 0) AS shadow_turns,
+                COALESCE(SUM(CASE WHEN shadow_active = 1 AND shadow_effort IS NOT NULL AND shadow_effort = baseline_effort THEN 1 ELSE 0 END), 0) AS agreements,
+                COALESCE(SUM(CASE WHEN likely_overrouted = 1 THEN 1 ELSE 0 END), 0) AS overrouted_turns,
+                COALESCE(SUM(CASE WHEN is_manual_override = 1 THEN 1 ELSE 0 END), 0) AS gold_override_turns
+            FROM routing_events
+            """
+        ).fetchone()
+        shadow_n = int(shadow_row["shadow_turns"] or 0) if shadow_row else 0
+        agree_n = int(shadow_row["agreements"] or 0) if shadow_row else 0
+        agreement_rate = round(agree_n / shadow_n, 4) if shadow_n > 0 else None
+        return {
+            "by_backend": [dict(r) for r in backend_rows],
+            "shadow_turns": shadow_n,
+            "shadow_agreement_rate": agreement_rate,
+            "likely_overrouted_turns": int(shadow_row["overrouted_turns"] or 0) if shadow_row else 0,
+            "gold_override_turns": int(shadow_row["gold_override_turns"] or 0) if shadow_row else 0,
+        }
+
     def _calibration_sync(self, retrain_min_samples: int) -> dict[str, Any]:
         with self._lock:
             rows = self._conn.execute(
@@ -261,6 +350,8 @@ class TelemetryDB:
                        ROUND(AVG(router_latency_ms), 1) AS avg_router_ms,
                        ROUND(AVG(ttft_ms), 1) AS avg_ttft_ms,
                        ROUND(AVG(total_latency_ms), 1) AS avg_total_ms,
+                       ROUND(AVG(thinking_tokens), 1) AS avg_thinking_tokens,
+                       ROUND(AVG(output_tokens), 1) AS avg_output_tokens,
                        SUM(pruned_tokens) AS total_pruned_tokens,
                        SUM(saved_tool_tokens) AS total_saved_tool_tokens,
                        ROUND(AVG(next_turn_repeated_error), 3) AS repeat_error_rate,
@@ -274,7 +365,7 @@ class TelemetryDB:
                 """
                 SELECT
                     COUNT(*) AS total_events,
-                    SUM(CASE WHEN next_turn_repeated_error IS NOT NULL THEN 1 ELSE 0 END) AS labeled_events,
+                    SUM(CASE WHEN next_turn_repeated_error IS NOT NULL OR is_manual_override = 1 THEN 1 ELSE 0 END) AS labeled_events,
                     COALESCE(SUM(pruned_tokens), 0) AS total_pruned_tokens,
                     COALESCE(SUM(saved_tool_tokens), 0) AS total_saved_tool_tokens,
                     COALESCE(SUM(vram_switched), 0) AS total_vram_switches
@@ -326,6 +417,9 @@ class TelemetryDB:
             recent = self._conn.execute(
                 """
                 SELECT request_id, decided_tier, executed_tier, mode, source, complexity,
+                       thinking_budget_tokens, thinking_tokens, output_tokens, had_tool_calls,
+                       likely_overrouted, is_manual_override, gold_label,
+                       system1_backend, system1_latency_ms, baseline_effort, shadow_effort,
                        tool_profile, saved_tool_tokens, pruned_tokens, thinking_enabled,
                        p_architect, router_latency_ms, ttft_ms, prompt_tokens_real,
                        cache_tokens, decode_tps, outcome_status,
@@ -334,6 +428,8 @@ class TelemetryDB:
                 ORDER BY ts DESC LIMIT 15
                 """
             ).fetchall()
+
+            s1_summary = self._query_system1_summary()
 
         labeled_n = int(savings_row["labeled_events"] or 0)
         return {
@@ -353,12 +449,13 @@ class TelemetryDB:
                 "avg_cache_hit_ratio": llama_row["avg_cache_hit_ratio"] if llama_row else None,
                 "avg_decode_tps": llama_row["avg_decode_tps"] if llama_row else None,
             },
+            "system1_telemetry": s1_summary,
             "summary_by_tier": [dict(r) for r in rows],
             "p_architect_buckets": [dict(r) for r in buckets],
             "recent_decisions": [dict(r) for r in recent],
         }
 
-    async def get_calibration_report(self, retrain_min_samples: int = 100) -> dict[str, Any]:
+    async def get_calibration_report(self, retrain_min_samples: int = 300) -> dict[str, Any]:
         return await asyncio.to_thread(self._calibration_sync, retrain_min_samples)
 
     def _export_labeled_sync(self, limit: int) -> list[dict[str, Any]]:
@@ -366,11 +463,15 @@ class TelemetryDB:
             rows = self._conn.execute(
                 """
                 SELECT request_id, ts, decided_tier, executed_tier, source, complexity,
+                       thinking_budget_tokens, thinking_tokens, output_tokens,
+                       had_tool_calls, likely_overrouted, is_manual_override, gold_label,
+                       system1_backend, system1_latency_ms, system1_scores_json,
+                       baseline_effort, shadow_effort,
                        tool_profile, pruning_level, thinking_enabled, p_architect,
                        had_input_error, next_turn_had_error, next_turn_repeated_error,
                        prompt_tokens_est, pruned_tokens, saved_tool_tokens, probe_snippet, reason
                 FROM routing_events
-                WHERE next_turn_repeated_error IS NOT NULL
+                WHERE next_turn_repeated_error IS NOT NULL OR is_manual_override = 1
                 ORDER BY ts DESC
                 LIMIT ?
                 """,
