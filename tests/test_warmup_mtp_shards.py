@@ -17,16 +17,16 @@ from scripts import engine, setup_model
 
 
 def _make_fake_llama_bin(tmp_path: Path, *, supports_mtp: bool) -> Path:
-    mtp_flag = "--spec-type TYPE (none, draft-mtp) --spec-draft-n-max N" if supports_mtp else "--ctx-size N"
+    mtp_flag = "--spec-type TYPE none draft-mtp --spec-draft-n-max N" if supports_mtp else "--ctx-size N"
     if os.name == "nt":
         p = tmp_path / "fake_llama.cmd"
         p.write_text(
             "@echo off\r\n"
-            'if "%1"=="--version" (\r\n'
-            "  echo version: 13100 (abcdef)\r\n"
-            "  exit /b 0\r\n"
-            ")\r\n"
+            'if "%1"=="--version" goto ver\r\n'
             f"echo usage: llama-server --jinja {mtp_flag}\r\n"
+            "exit /b 0\r\n"
+            ":ver\r\n"
+            "echo version: 13100 abcdef\r\n"
             "exit /b 0\r\n",
             encoding="utf-8",
         )
