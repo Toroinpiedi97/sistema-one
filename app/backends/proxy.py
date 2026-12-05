@@ -55,8 +55,11 @@ def _strip_think_from_json_body(body: dict[str, Any]) -> dict[str, Any]:
         if not isinstance(choice, dict):
             continue
         msg = choice.get("message")
-        if isinstance(msg, dict) and isinstance(msg.get("content"), str):
-            msg["content"] = _strip_think_tags_text(msg["content"])
+        if isinstance(msg, dict):
+            msg.pop("reasoning_content", None)
+            msg.pop("reasoning", None)
+            if isinstance(msg.get("content"), str):
+                msg["content"] = _strip_think_tags_text(msg["content"])
     return body
 
 
@@ -133,7 +136,7 @@ class _ThinkTextFilter:
 
 
 class _ThinkSSEFilter:
-    """Filtra blocchi <think>...</think> nei frame SSE preserving timings, tool_calls e [DONE]."""
+    """Filtra blocchi <think>...</think> e reasoning_content nei frame SSE preservando timings, tool_calls e [DONE]."""
 
     def __init__(self) -> None:
         self._line_buf = ""
@@ -162,17 +165,27 @@ class _ThinkSSEFilter:
         delta = choice0.get("delta")
         if not isinstance(delta, dict):
             return line
-        content = delta.get("content")
-        if not isinstance(content, str):
-            return line
 
         self._last_template = obj
-        cleaned = self._text_filter.feed(content)
-        if cleaned == content:
+        had_reasoning = ("reasoning_content" in delta) or ("reasoning" in delta)
+        delta.pop("reasoning_content", None)
+        delta.pop("reasoning", None)
+
+        content = delta.get("content")
+        changed_content = False
+        if isinstance(content, str):
+            cleaned = self._text_filter.feed(content)
+            if cleaned != content:
+                changed_content = True
+                delta["content"] = cleaned
+
+        if not had_reasoning and not changed_content:
             return line
-        if cleaned == "" and not delta.get("tool_calls") and choice0.get("finish_reason") is None and "timings" not in obj:
+
+        cur_content = delta.get("content")
+        no_visible_text = cur_content is None or cur_content == ""
+        if no_visible_text and not delta.get("tool_calls") and choice0.get("finish_reason") is None and "timings" not in obj:
             return None
-        delta["content"] = cleaned
         ending = "\n" if line.endswith("\n") else ""
         return f"data: {json.dumps(obj, ensure_ascii=False)}{ending}"
 
@@ -233,6 +246,20 @@ def _extract_llama_timings(data: dict[str, Any]) -> tuple[int | None, int | None
     return prompt_n, cache_n, decode_tps
 
 
+def _extract_predicted_tokens(data: dict[str, Any]) -> int | None:
+    timings = data.get("timings")
+    if isinstance(timings, dict):
+        raw_pred = timings.get("predicted_n")
+        if isinstance(raw_pred, (int, float)) and not isinstance(raw_pred, bool):
+            return int(raw_pred)
+    usage = data.get("usage")
+    if isinstance(usage, dict):
+        raw_comp = usage.get("completion_tokens")
+        if isinstance(raw_comp, (int, float)) and not isinstance(raw_comp, bool):
+            return int(raw_comp)
+    return None
+
+
 def _extract_timings_from_sse_tail(tail_bytes: bytes) -> tuple[int | None, int | None, float | None]:
     """Scandisce la coda degli ultimi chunk SSE per estrarre i timings finali di llama-server."""
     if not tail_bytes:
@@ -254,6 +281,28 @@ def _extract_timings_from_sse_tail(tail_bytes: bytes) -> tuple[int | None, int |
             if prompt_n is not None or cache_n is not None or decode_tps is not None:
                 return prompt_n, cache_n, decode_tps
     return None, None, None
+
+
+def _extract_predicted_from_sse_tail(tail_bytes: bytes) -> int | None:
+    if not tail_bytes:
+        return None
+    text = tail_bytes.decode("utf-8", errors="ignore")
+    for line in reversed(text.splitlines()):
+        stripped = line.strip()
+        if not stripped.startswith("data:"):
+            continue
+        payload_str = stripped[5:].strip()
+        if not payload_str or payload_str == "[DONE]":
+            continue
+        try:
+            obj = json.loads(payload_str)
+        except Exception:
+            continue
+        if isinstance(obj, dict):
+            pred = _extract_predicted_tokens(obj)
+            if pred is not None:
+                return pred
+    return None
 
 
 def diagnose_low_tps(
@@ -334,6 +383,7 @@ class InferenceProxy:
         decode_tps: float | None,
         ttft_ms: float | None,
         *,
+        predicted_n: int | None = None,
         is_sidecar: bool = False,
         tier_cfg: TierConfig | None = None,
     ) -> float | None:
@@ -341,8 +391,8 @@ class InferenceProxy:
         if prompt_n is not None and cache_n is not None and (prompt_n + cache_n) > 0:
             cache_hit_ratio = cache_n / (prompt_n + cache_n)
 
-        if not is_sidecar and (prompt_n is not None or cache_n is not None):
-            ctx_used = int(prompt_n or 0) + int(cache_n or 0)
+        if not is_sidecar and (prompt_n is not None or cache_n is not None or predicted_n is not None):
+            ctx_used = int(prompt_n or 0) + int(cache_n or 0) + int(predicted_n or 0)
             ctx_limit = self._context_limit(tier_cfg)
             ctx_pct = (ctx_used / max(1, ctx_limit)) * 100.0
             if ctx_pct >= 80.0:
@@ -610,6 +660,7 @@ class InferenceProxy:
             cache_hit_val: float | None = None,
             prompt_n_val: int | None = None,
             cache_n_val: int | None = None,
+            predicted_n_val: int | None = None,
         ) -> None:
             nonlocal released_lifecycle
             if released_lifecycle:
@@ -625,6 +676,7 @@ class InferenceProxy:
                     cache_hit_ratio=cache_hit_val,
                     prompt_tokens=prompt_n_val,
                     cache_tokens=cache_n_val,
+                    predicted_tokens=predicted_n_val,
                     is_sidecar=is_sidecar,
                     thinking_enabled=decision.thinking_enabled,
                     complexity=decision.complexity.value,
@@ -688,6 +740,7 @@ class InferenceProxy:
                 finalized = True
                 prompt_n: int | None = None
                 cache_n: int | None = None
+                predicted_n: int | None = None
                 decode_tps: float | None = None
                 cache_hit_ratio: float | None = None
                 with anyio.CancelScope(shield=True):
@@ -697,7 +750,9 @@ class InferenceProxy:
                         finally:
                             await stack.aclose()
                         total_ms = (time.perf_counter() - t_start) * 1000
-                        prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(bytes(tail_buf))
+                        tail_bytes = bytes(tail_buf)
+                        prompt_n, cache_n, decode_tps = _extract_timings_from_sse_tail(tail_bytes)
+                        predicted_n = _extract_predicted_from_sse_tail(tail_bytes)
                         cache_hit_ratio = await self._observe_tps(
                             request_id,
                             cfg,
@@ -705,6 +760,7 @@ class InferenceProxy:
                             cache_n,
                             decode_tps,
                             ttft_ms,
+                            predicted_n=predicted_n,
                             is_sidecar=is_sidecar,
                             tier_cfg=tier_cfg,
                         )
@@ -727,6 +783,7 @@ class InferenceProxy:
                             cache_hit_val=cache_hit_ratio,
                             prompt_n_val=prompt_n,
                             cache_n_val=cache_n,
+                            predicted_n_val=predicted_n,
                         )
 
             async def safe_byte_stream() -> AsyncIterator[bytes]:
@@ -785,6 +842,7 @@ class InferenceProxy:
         non_stream_outcome = "upstream_error"
         prompt_n_ns: int | None = None
         cache_n_ns: int | None = None
+        predicted_n_ns: int | None = None
         decode_tps_ns: float | None = None
         cache_hit_ns: float | None = None
         total_ms_ns: float | None = None
@@ -805,6 +863,7 @@ class InferenceProxy:
                 body = _strip_think_from_json_body(body)
             total_ms_ns = (time.perf_counter() - t_start) * 1000
             prompt_n_ns, cache_n_ns, decode_tps_ns = _extract_llama_timings(body)
+            predicted_n_ns = _extract_predicted_tokens(body)
             cache_hit_ns = await self._observe_tps(
                 request_id,
                 cfg,
@@ -812,6 +871,7 @@ class InferenceProxy:
                 cache_n_ns,
                 decode_tps_ns,
                 total_ms_ns,
+                predicted_n=predicted_n_ns,
                 is_sidecar=is_sidecar,
                 tier_cfg=tier_cfg,
             )
@@ -819,8 +879,8 @@ class InferenceProxy:
                 diag_headers["X-SysRouter-Decode-TPS"] = f"{decode_tps_ns:.2f}"
             if cache_hit_ns is not None:
                 diag_headers["X-SysRouter-Cache-Hit"] = f"{cache_hit_ns:.4f}"
-            if prompt_n_ns is not None or cache_n_ns is not None:
-                ctx_used_ns = int(prompt_n_ns or 0) + int(cache_n_ns or 0)
+            if prompt_n_ns is not None or cache_n_ns is not None or predicted_n_ns is not None:
+                ctx_used_ns = int(prompt_n_ns or 0) + int(cache_n_ns or 0) + int(predicted_n_ns or 0)
                 ctx_pct_ns = round(min(999.9, (ctx_used_ns / max(1, self._context_limit(tier_cfg))) * 100.0), 1)
                 diag_headers["X-SysRouter-Context-Used"] = str(ctx_used_ns)
                 diag_headers["X-SysRouter-Context-Pct"] = f"{ctx_pct_ns:.1f}"
@@ -846,5 +906,6 @@ class InferenceProxy:
                 cache_hit_val=cache_hit_ns,
                 prompt_n_val=prompt_n_ns,
                 cache_n_val=cache_n_ns,
+                predicted_n_val=predicted_n_ns,
             )
 

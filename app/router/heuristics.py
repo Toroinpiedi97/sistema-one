@@ -47,22 +47,26 @@ def apply_thinking_override(
     decision: RouteDecision,
     override: ThinkingOverrideMode | str | None,
 ) -> RouteDecision:
-    """Applica il toggle manuale utente (auto | on | off) preservando i sidecar IDE."""
+    """Applica il toggle manuale globale (auto | on | off).
+
+    Precedenza: sidecar (sempre OFF) > comando per-messaggio (@deep/@fast o alias) > toggle globale > euristica.
+    """
     if override is None:
         return decision
     mode = ThinkingOverrideMode(str(override).lower())
     if mode == ThinkingOverrideMode.AUTO:
+        return decision
+    if decision.source in (RoutingSource.SIDECAR_BYPASS, RoutingSource.MANUAL_OVERRIDE):
         return decision
     if mode == ThinkingOverrideMode.OFF:
         decision.thinking_enabled = False
         if "[thinking=OFF]" not in decision.reason:
             decision.reason = f"{decision.reason} [thinking=OFF]"
         return decision
-    # ThinkingOverrideMode.ON: forza ON su tutti i turni reali, lascia OFF sui sidecar IDE
-    if decision.source != RoutingSource.SIDECAR_BYPASS:
-        decision.thinking_enabled = True
-        if "[thinking=ON]" not in decision.reason:
-            decision.reason = f"{decision.reason} [thinking=ON]"
+    # ThinkingOverrideMode.ON
+    decision.thinking_enabled = True
+    if "[thinking=ON]" not in decision.reason:
+        decision.reason = f"{decision.reason} [thinking=ON]"
     return decision
 
 

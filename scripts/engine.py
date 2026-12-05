@@ -57,6 +57,7 @@ from app.system.gpu_controller import (
     detect_vram_hogs,
     diagnose_gpu_health,
 )
+from app.system.model_shards import variant_files_status
 from app.system.optimizer import ResourceOptimizer
 from app.system.win_runtime import (
     KeepAwake,
@@ -296,7 +297,7 @@ def start_background_warmup(
                     "messages": [{"role": "user", "content": "ping"}],
                     "max_tokens": 1,
                     "temperature": 0.0,
-                    "cache_prompt": True,
+                    "cache_prompt": False,
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
                 headers={"Authorization": f"Bearer {llama_api_key}"},
@@ -411,8 +412,16 @@ def _run_preflight(
     llama_bin: str | None = None,
     skip_preflight: bool = False,
     strict_preflight: bool = False,
+    variant_cfg: dict[str, Any] | None = None,
 ) -> None:
-    if not model_path.exists():
+    if variant_cfg is not None and variant_cfg.get("files"):
+        all_present, _present, missing_shards, _bytes = variant_files_status(model_path.parent, variant_cfg)
+        if not all_present:
+            raise RuntimeError(
+                f"Shard GGUF mancanti in {model_path.parent}: {', '.join(missing_shards)}\n"
+                "Scaricali prima con: python3 scripts/setup_model.py"
+            )
+    elif not model_path.exists():
         raise RuntimeError(
             f"Modello GGUF non trovato: {model_path}\n"
             "Scaricalo prima con: python3 scripts/setup_model.py"
@@ -698,6 +707,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             llama_bin=llama_cmd[0],
             skip_preflight=args.skip_preflight,
             strict_preflight=getattr(args, "strict_preflight", False),
+            variant_cfg=preset["variants"][chosen_variant],
         )
 
         # Ispezione VRAM esterna + applicazione profilo GPU opt-in (mai overclock)
@@ -1260,6 +1270,7 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
     gates = preset.get("bench_gates", {})
     base_url = args.url.rstrip("/")
     chat_url = f"{base_url}/v1/chat/completions"
+    bench_model = "sysrouter/fast" if str(args.model).strip().lower() == "sysrouter/auto" else args.model
     runs = max(2, int(args.runs))
     api_key = os.getenv("LLAMA_API_KEY", "").strip() or None
     req_extra: dict[str, Any] = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
@@ -1270,10 +1281,11 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
     httpx.post(
         chat_url,
         json={
-            "model": args.model,
+            "model": bench_model,
             "messages": [{"role": "user", "content": "Rispondi solo OK."}],
             "max_tokens": 8,
             "temperature": 0.0,
+            "chat_template_kwargs": {"enable_thinking": False},
         },
         timeout=120.0,
         **req_extra,
@@ -1307,10 +1319,11 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
             resp = httpx.post(
                 chat_url,
                 json={
-                    "model": args.model,
+                    "model": bench_model,
                     "messages": [{"role": "user", "content": prompt}],
                     "max_tokens": 64,
                     "temperature": 0.0,
+                    "chat_template_kwargs": {"enable_thinking": False},
                 },
                 timeout=300.0,
                 **req_extra,
@@ -1416,15 +1429,21 @@ def _cmd_tune_impl(args: argparse.Namespace, tune_job: WindowsJobController) -> 
     print(f"=== Sistema One Auto-Tuner ({len(tune_grid)} configurazioni, {runs} run su 4kt ciascuna) ===")
     for name, raw_cand in tune_grid.items():
         cand_args = [str(a) for a in (raw_cand or [])]
-        cmd, model_path, _chosen = _build_tune_candidate_cmd(
+        cmd, model_path, chosen_var_name = _build_tune_candidate_cmd(
             preset,
             args.variant,
             cand_args,
             llama_bin=args.llama_bin,
             models_dir_override=args.models_dir,
         )
-        if not model_path.exists():
-            raise RuntimeError(f"Modello GGUF non trovato: {model_path}")
+        all_ok, _present, missing_shards, _bytes = variant_files_status(
+            model_path.parent,
+            preset["variants"][chosen_var_name],
+        )
+        if not all_ok:
+            raise RuntimeError(
+                f"Shard GGUF mancanti in {model_path.parent}: {', '.join(missing_shards)}"
+            )
 
         print(f"\n[Tune:{name}] Avvio: {' '.join(cand_args)}")
         llama_env = build_cuda_env(os.environ)

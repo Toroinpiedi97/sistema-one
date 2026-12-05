@@ -467,6 +467,7 @@ def run_soak(
     min_cache_hit = float(gates_cfg.get("min_cache_hit_ratio", 0.80))
 
     chat_url = f"{base_url.rstrip('/')}/v1/chat/completions"
+    soak_fast_model = "sysrouter/fast" if model.strip().lower() == "sysrouter/auto" else model
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
     opt = ResourceOptimizer()
     failures: list[str] = []
@@ -479,7 +480,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": "Rispondi solo OK"}],
                     "max_tokens": 8,
                     "temperature": 0.0,
@@ -510,7 +511,7 @@ def run_soak(
                         chat_url,
                         headers=headers,
                         json={
-                            "model": model,
+                            "model": soak_fast_model,
                             "messages": [{"role": "user", "content": prompt}],
                             "max_tokens": 128,
                             "temperature": 0.0,
@@ -536,7 +537,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": f"Context:\n{shared_prefix}\nAnalizza turno 1"}],
                     "max_tokens": 32,
                     "temperature": 0.0,
@@ -546,7 +547,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": "Generate a concise title for this conversation."}],
                     "max_tokens": 16,
                     "temperature": 0.0,
@@ -556,7 +557,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": f"Context:\n{shared_prefix}\nAnalizza turno 2"}],
                     "max_tokens": 32,
                     "temperature": 0.0,
@@ -586,7 +587,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": "Scrivi una guida lunga passo passo."}],
                     "stream": True,
                     "max_tokens": 64,
@@ -602,7 +603,7 @@ def run_soak(
                 chat_url,
                 headers=headers,
                 json={
-                    "model": model,
+                    "model": soak_fast_model,
                     "messages": [{"role": "user", "content": "Rispondi OK dopo cancel"}],
                     "max_tokens": 8,
                 },
@@ -623,7 +624,7 @@ def run_soak(
                     chat_url,
                     headers=headers,
                     json={
-                        "model": model,
+                        "model": soak_fast_model,
                         "messages": [{"role": "user", "content": f"Context:\n{shared_prefix}\nTurno soak {idx}: OK?"}],
                         "max_tokens": 32,
                         "temperature": 0.0,

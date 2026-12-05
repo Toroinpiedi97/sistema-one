@@ -52,20 +52,22 @@ def test_live_ring_context_meter_thresholds_and_sidecar_exclusion() -> None:
     assert snap1["last_thinking_enabled"] is False
     assert snap1["thinking_on_ratio"] == 0.0
 
-    # Turno al 75% -> warn (soglia 70%)
+    # Turno al 75% (prompt + cache + predicted_tokens) -> warn (soglia 70%)
     ring.request_started()
     ring.request_finished(
         request_id="req10002",
         outcome="ok",
         tier="worker_fast",
         decode_tps=40.0,
-        prompt_tokens=4576,
+        prompt_tokens=3576,
         cache_tokens=20000,
+        predicted_tokens=1000,
         is_sidecar=False,
         thinking_enabled=True,
         complexity="worker_think",
     )
     snap2 = ring.snapshot()
+    assert snap2["context_used_tokens"] == 24576
     assert snap2["context_pct"] == 75.0
     assert snap2["context_status"] == "warn"
     assert snap2["thinking_on_ratio"] == 0.5
@@ -192,9 +194,16 @@ def test_adaptive_thinking_decisions_and_live_override() -> None:
     assert dec_sidecar.source == RoutingSource.SIDECAR_BYPASS
     assert dec_sidecar.thinking_enabled is False
 
-    # 7. Toggle utente manuale: OFF forza False anche su @deep / errori
-    dec_forced_off = evaluate_tier0(req_deep, cfg, obs, thinking_override=ThinkingOverrideMode.OFF)
-    assert dec_forced_off is not None and dec_forced_off.thinking_enabled is False
+    # 7. Toggle utente manuale: OFF forza False sui turni normali/keyword/errori,
+    # mentre i comandi per-messaggio (@deep/@fast o alias) hanno precedenza sul toggle globale
+    dec_forced_off_kw = evaluate_tier0(req_kw, cfg, obs_kw, thinking_override=ThinkingOverrideMode.OFF)
+    assert dec_forced_off_kw is not None and dec_forced_off_kw.thinking_enabled is False
+
+    dec_deep_in_off = evaluate_tier0(req_deep, cfg, obs, thinking_override=ThinkingOverrideMode.OFF)
+    assert dec_deep_in_off is not None and dec_deep_in_off.thinking_enabled is True
+
+    dec_fast_in_on = evaluate_tier0(req_fast, cfg, obs, thinking_override=ThinkingOverrideMode.ON)
+    assert dec_fast_in_on is not None and dec_fast_in_on.thinking_enabled is False
 
 
 def test_strip_think_text_and_sse_split_chunks() -> None:
@@ -203,14 +212,17 @@ def test_strip_think_text_and_sse_split_chunks() -> None:
 
     flt = _ThinkSSEFilter()
     chunks = [
+        b'data: {"id":"1","choices":[{"index":0,"delta":{"reasoning_content":"ragionamento segreto"},"finish_reason":null}]}\n\n',
         b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"<th"},"finish_reason":null}]}\n\n',
         b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"ink>segreto interno</thi"},"finish_reason":null}]}\n\n',
         b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"nk>  Ciao "},"finish_reason":null}]}\n\n',
-        b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"mondo <3"},"finish_reason":"stop"}],"timings":{"prompt_n":100,"cache_n":900,"predicted_per_second":55.0}}\n\n',
+        b'data: {"id":"1","choices":[{"index":0,"delta":{"content":"mondo <3"},"finish_reason":"stop"}],"timings":{"prompt_n":100,"cache_n":900,"predicted_n":42,"predicted_per_second":55.0}}\n\n',
         b"data: [DONE]\n\n",
     ]
     out = b"".join(flt.process_chunk(c) for c in chunks) + flt.finalize()
     text = out.decode("utf-8")
+    assert "ragionamento segreto" not in text
+    assert "reasoning_content" not in text
     assert "segreto interno" not in text
     assert "<think>" not in text
     assert "Ciao " in text
@@ -234,8 +246,17 @@ async def test_proxy_chat_template_kwargs_fallback_and_strip_think(tmp_path: Pat
             200,
             json={
                 "id": "cmpl-1",
-                "choices": [{"index": 0, "message": {"role": "assistant", "content": "<think>spurio</think>OK!"}}],
-                "timings": {"prompt_n": 1000, "cache_n": 27000, "predicted_per_second": 48.5},
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": "ragionamento nascosto",
+                            "content": "<think>spurio</think>OK!",
+                        },
+                    }
+                ],
+                "timings": {"prompt_n": 1000, "cache_n": 26500, "predicted_n": 500, "predicted_per_second": 48.5},
             },
         )
 
@@ -272,10 +293,11 @@ async def test_proxy_chat_template_kwargs_fallback_and_strip_think(tmp_path: Pat
         assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
         assert "chat_template_kwargs" not in seen_payloads[1]
         assert proxy._chat_template_kwargs_supported is False
-        # <think> spurio ripulito quando thinking=False
+        # <think> spurio + reasoning_content ripuliti quando thinking=False
         parsed = json.loads(resp.body.decode("utf-8"))
         assert parsed["choices"][0]["message"]["content"] == "OK!"
-        # Header contesto reale + anello aggiornato (>85% critical)
+        assert "reasoning_content" not in parsed["choices"][0]["message"]
+        # Header contesto reale (prompt_n + cache_n + predicted_n = 28000) + anello aggiornato (>85% critical)
         assert resp.headers["X-SysRouter-Context-Used"] == "28000"
         assert float(resp.headers["X-SysRouter-Context-Pct"]) == 85.4
         snap = ring.snapshot()

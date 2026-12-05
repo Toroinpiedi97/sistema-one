@@ -103,6 +103,7 @@ def test_background_warmup_tiny_call_and_busy_skip() -> None:
     t_ok.join(timeout=3.0)
     assert len(called) == 1
     assert called[0]["json"]["max_tokens"] == 1
+    assert called[0]["json"]["cache_prompt"] is False
     assert called[0]["json"]["chat_template_kwargs"] == {"enable_thinking": False}
     assert any("0 MB disco" in line for line in logs)
 
@@ -173,13 +174,23 @@ def test_multishard_gguf_resolution_doctor_recipes_and_setup(tmp_path: Path, mon
     preset_path = tmp_path / "preset_multi.yaml"
     preset_path.write_text(yaml.safe_dump(preset_data), encoding="utf-8")
 
-    # 1. Solo shard 1/2 presente -> incompleto ovunque
+    # 1. Solo shard 1/2 presente -> incompleto ovunque (anche in engine._run_preflight!)
     entries = resolve_variant_files(preset_data["variants"]["ud_q4_xl"])
     assert len(entries) == 2
     ok_all, present, missing, _ = variant_files_status(models_dir, preset_data["variants"]["ud_q4_xl"])
     assert ok_all is False
     assert len(present) == 1
     assert missing == [s2.name]
+
+    with pytest.raises(RuntimeError, match="Shard GGUF mancanti"):
+        engine._run_preflight(
+            preset_data,
+            s1,
+            direct=True,
+            router_port=59995,
+            skip_preflight=True,
+            variant_cfg=preset_data["variants"]["ud_q4_xl"],
+        )
 
     det_inc = detect_installed_variants(preset_path, models_dir_override=models_dir)
     ud_row = next(v for v in det_inc["variants"] if v["name"] == "ud_q4_xl")
@@ -220,7 +231,16 @@ def test_multishard_gguf_resolution_doctor_recipes_and_setup(tmp_path: Path, mon
     assert downloaded == [s2.name]
     assert not old_single.exists()
 
-    # 3. Ora entrambi gli shard sono presenti e verificati con SHA256
+    # 3. Ora entrambi gli shard sono presenti e verificati (preflight, recipes, doctor)
+    engine._run_preflight(
+        preset_data,
+        s1,
+        direct=True,
+        router_port=59995,
+        skip_preflight=True,
+        variant_cfg=preset_data["variants"]["ud_q4_xl"],
+    )
+
     det_ok = detect_installed_variants(preset_path, models_dir_override=models_dir)
     ud_row_ok = next(v for v in det_ok["variants"] if v["name"] == "ud_q4_xl")
     assert ud_row_ok["installed"] is True

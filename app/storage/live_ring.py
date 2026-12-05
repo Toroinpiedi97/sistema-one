@@ -53,6 +53,7 @@ class LiveTelemetryRing:
         cache_hit_ratio: float | None = None,
         prompt_tokens: int | None = None,
         cache_tokens: int | None = None,
+        predicted_tokens: int | None = None,
         is_sidecar: bool = False,
         thinking_enabled: bool | None = None,
         complexity: str | None = None,
@@ -60,8 +61,8 @@ class LiveTelemetryRing:
         tps_diagnosis: list[str] | None = None,
     ) -> None:
         ctx_tokens: int | None = None
-        if prompt_tokens is not None or cache_tokens is not None:
-            ctx_tokens = int(prompt_tokens or 0) + int(cache_tokens or 0)
+        if prompt_tokens is not None or cache_tokens is not None or predicted_tokens is not None:
+            ctx_tokens = int(prompt_tokens or 0) + int(cache_tokens or 0) + int(predicted_tokens or 0)
 
         entry = {
             "ts": round(time.time(), 2),
@@ -73,6 +74,7 @@ class LiveTelemetryRing:
             "cache_hit_ratio": round(float(cache_hit_ratio), 4) if cache_hit_ratio is not None else None,
             "prompt_tokens": int(prompt_tokens) if prompt_tokens is not None else None,
             "cache_tokens": int(cache_tokens) if cache_tokens is not None else None,
+            "predicted_tokens": int(predicted_tokens) if predicted_tokens is not None else None,
             "context_tokens": ctx_tokens,
             "sidecar": bool(is_sidecar),
             "thinking": bool(thinking_enabled) if thinking_enabled is not None else None,
