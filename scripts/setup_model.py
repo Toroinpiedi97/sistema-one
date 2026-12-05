@@ -183,23 +183,29 @@ def download_and_verify(
     expected_size_gb = float(var.get("expected_size_gb", 0.0))
     margin_gb = float(preset.get("preflight", {}).get("min_disk_margin_gb", 5.0))
 
-    if replace_others and not verify_only:
-        removed, freed_gb = replace_other_preset_variants(preset, chosen, models_dir)
-        if removed:
-            names = ", ".join(p.name for p in removed)
-            print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
-
     if not verify_only and not target_file.exists():
-        ok_disk, free_gb = check_disk_space(models_dir, expected_size_gb, margin_gb)
+        replaceable = find_replaceable_files(preset, chosen, models_dir) if replace_others else []
+        reclaimable_gb = sum(p.stat().st_size / (1000 ** 3) for p in replaceable)
+        net_required_gb = max(0.0, expected_size_gb - reclaimable_gb)
+        ok_disk, free_gb = check_disk_space(models_dir, net_required_gb, margin_gb)
         if not ok_disk:
             raise RuntimeError(
-                f"Spazio disco insufficiente su {models_dir}: liberi {free_gb:.1f} GB, "
+                f"Spazio disco insufficiente su {models_dir}: liberi {free_gb:.1f} GB "
+                f"(+ {reclaimable_gb:.1f} GB recuperabili), "
                 f"servono almeno {expected_size_gb + margin_gb:.1f} GB "
                 f"({expected_size_gb:.1f} GB file + {margin_gb:.1f} GB margine)."
             )
 
+        hf_cli = find_hf_cli()
+
+        if replace_others:
+            removed, freed_gb = replace_other_preset_variants(preset, chosen, models_dir)
+            if removed:
+                names = ", ".join(p.name for p in removed)
+                print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
+
         cmd = [
-            *find_hf_cli(),
+            *hf_cli,
             str(var["repo_id"]),
             str(var["filename"]),
             "--revision",
@@ -214,6 +220,11 @@ def download_and_verify(
         proc = subprocess.run(cmd, check=False)
         if proc.returncode != 0:
             raise RuntimeError(f"Download fallito (exit code {proc.returncode})")
+    elif replace_others and not verify_only and target_file.exists():
+        removed, freed_gb = replace_other_preset_variants(preset, chosen, models_dir)
+        if removed:
+            names = ", ".join(p.name for p in removed)
+            print(f"[{chosen}] Rimossi {len(removed)} file del preset ({freed_gb:.2f} GB liberati): {names}")
 
     if not target_file.exists():
         raise FileNotFoundError(f"File GGUF non trovato dopo il download: {target_file}")

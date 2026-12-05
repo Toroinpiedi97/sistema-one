@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import collections
 import json
+import os
 import secrets
 import socket
 import subprocess
@@ -43,6 +44,13 @@ from app.system.control_recipes import (
 from app.system.diagnostics import _is_port_free
 
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _utf8_subprocess_env() -> dict[str, str]:
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
 
 
 def _now_iso() -> str:
@@ -171,6 +179,7 @@ class JobRunner:
         proc = subprocess.Popen(
             cmd,
             cwd=str(_REPO_ROOT),
+            env=_utf8_subprocess_env(),
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -774,7 +783,7 @@ def run_web_server(
 
 
 def _default_cli_step_executor(step: RecipeStep, cmd: list[str]) -> int:
-    proc = subprocess.run(cmd, cwd=str(_REPO_ROOT))
+    proc = subprocess.run(cmd, cwd=str(_REPO_ROOT), env=_utf8_subprocess_env())
     return int(proc.returncode)
 
 

@@ -415,3 +415,122 @@ async def test_live_telemetry_ring_proxy_endpoint_and_no_admin_token_leak(
     assert "top-secret-admin-xyz" not in html
     assert "top-secret-admin-xyz" not in state_json
     assert '"avg_decode_tps":32.0' in state_json or '"avg_decode_tps": 32.0' in state_json
+
+
+def test_audit_bugfixes_replace_safety_utf8_security_bench_down_and_fit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from app.security import require_admin_auth, write_secret_file
+    from scripts import engine, setup_model
+
+    # 1. setup_model --replace NON deve cancellare il modello funzionante se manca hf CLI o spazio disco
+    preset_path = tmp_path / "preset.yaml"
+    preset_path.write_text(
+        yaml.safe_dump(
+            {
+                "name": "p",
+                "default_variant": "v1",
+                "models_dir": str(tmp_path),
+                "preflight": {"min_disk_margin_gb": 5.0},
+                "variants": {
+                    "v1": {"repo_id": "o/r", "filename": "v1.gguf", "expected_size_gb": 10.0},
+                    "v2": {"repo_id": "o/r", "filename": "v2.gguf", "expected_size_gb": 15.0},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    existing_model = tmp_path / "v1.gguf"
+    existing_model.write_bytes(b"KEEP-SAFE")
+
+    with (
+        patch("scripts.setup_model.check_disk_space", return_value=(False, 2.0)),
+    ):
+        with pytest.raises(RuntimeError, match="Spazio disco insufficiente"):
+            setup_model.download_and_verify(preset_path, "v2", models_dir_override=tmp_path, replace_others=True)
+    assert existing_model.exists()
+
+    with (
+        patch("scripts.setup_model.check_disk_space", return_value=(True, 100.0)),
+        patch("scripts.setup_model.find_hf_cli", side_effect=RuntimeError("hf mancante")),
+    ):
+        with pytest.raises(RuntimeError, match="hf mancante"):
+            setup_model.download_and_verify(preset_path, "v2", models_dir_override=tmp_path, replace_others=True)
+    assert existing_model.exists()
+
+    # 2. control._utf8_subprocess_env imposta PYTHONUTF8=1 e PYTHONIOENCODING=utf-8
+    utf8_env = control._utf8_subprocess_env()
+    assert utf8_env["PYTHONUTF8"] == "1"
+    assert utf8_env["PYTHONIOENCODING"] == "utf-8"
+
+    # 3. engine.cmd_down pulisce lock stantio e admin.token anche senza engine.pid
+    rt = tmp_path / "rt_down"
+    rt.mkdir()
+    pid_f = rt / "engine.pid"
+    lock_f = rt / "engine.lock"
+    stop_f = rt / "engine.stop"
+    tok_f = rt / "admin.token"
+    gpu_f = rt / "gpu_state.json"
+    lock_f.write_text(json.dumps({"pid": 999999, "create_time": 1.0}), encoding="utf-8")
+    tok_f.write_text("stale-tok\n", encoding="utf-8")
+
+    monkeypatch.setattr(engine, "RUNTIME_DIR", rt)
+    monkeypatch.setattr(engine, "PID_FILE", pid_f)
+    monkeypatch.setattr(engine, "LOCK_FILE", lock_f)
+    monkeypatch.setattr(engine, "STOP_FILE", stop_f)
+    monkeypatch.setattr(engine, "ADMIN_TOKEN_FILE", tok_f)
+    monkeypatch.setattr(engine, "GPU_STATE_FILE", gpu_f)
+    assert engine.cmd_down(SimpleNamespace()) == 0
+    assert not lock_f.exists()
+    assert not tok_f.exists()
+
+    # 4. security.py: write_secret_file 0600 su POSIX + require_admin_auth rifiuta Host vuoto (403)
+    sec_file = tmp_path / "s.token"
+    write_secret_file(sec_file, "abc123")
+    if os.name != "nt":
+        assert (sec_file.stat().st_mode & 0o777) == 0o600
+    monkeypatch.setenv("SYSROUTER_ADMIN_TOKEN", "abc123")
+    from fastapi import HTTPException
+
+    fake_req = SimpleNamespace(headers={})
+    with pytest.raises(HTTPException) as exc_info:
+        require_admin_auth(fake_req, authorization="Bearer abc123", origin=None)  # type: ignore[arg-type]
+    assert exc_info.value.status_code == 403
+
+    # 5. bench default punta al router :4000 e inoltra Authorization Bearer se LLAMA_API_KEY è impostata
+    bench_ns = engine.build_parser().parse_args(["bench"])
+    assert bench_ns.url == "http://127.0.0.1:4000"
+    assert bench_ns.model == "sysrouter/auto"
+
+    seen_headers: list[dict[str, str]] = []
+
+    def _capture_post(url: str, json: dict[str, Any], timeout: float, headers: dict[str, str] | None = None) -> Any:
+        seen_headers.append(headers or {})
+        r = SimpleNamespace(status_code=200)
+        r.raise_for_status = lambda: None
+        r.json = lambda: {"timings": {"prompt_n": 100, "cache_n": 900, "prompt_ms": 100.0, "predicted_per_second": 30.0}}
+        return r
+
+    monkeypatch.setenv("LLAMA_API_KEY", "ephemeral-k")
+    with (
+        patch("scripts.engine.httpx.post", side_effect=_capture_post),
+        patch("scripts.engine._sample_resources", return_value=(8000, 10.0)),
+    ):
+        rc_b = engine.cmd_bench(
+            SimpleNamespace(preset=preset_path, url="http://127.0.0.1:4000", model="sysrouter/auto", runs=2, no_gate=True)
+        )
+    assert rc_b == 0
+    assert seen_headers and seen_headers[0].get("Authorization") == "Bearer ephemeral-k"
+
+    # 6. model_fit: no_fit causato solo da Commit Limit basso NON emette warning contraddittorio su RAM < 2 GiB
+    real_preset = yaml.safe_load(DEFAULT_PRESET.read_text(encoding="utf-8"))
+    fit_commit = estimate_model_fit(real_preset, "iq4_xs", vram_free_gib=11.0, ram_free_gib=22.0, commit_avail_gib=4.0)
+    assert fit_commit["fit_label"] == "no_fit"
+    assert all("< 2.0 GiB" not in w for w in fit_commit["warnings"])
+    assert any("Commit Windows" in w for w in fit_commit["warnings"])
+

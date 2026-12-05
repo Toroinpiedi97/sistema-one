@@ -549,7 +549,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         # Segreti effimeri di sessione (mai esposti nella command line)
         llama_api_key = os.getenv("LLAMA_API_KEY", "").strip() or secrets.token_urlsafe(24)
-        if not os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip() and not ADMIN_TOKEN_FILE.exists():
+        if not os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip():
             write_secret_file(ADMIN_TOKEN_FILE, secrets.token_urlsafe(32))
             admin_token_created = True
 
@@ -864,10 +864,14 @@ def cmd_up(args: argparse.Namespace) -> int:
 
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
     sup_log = _open_rotated_log(LOGS_DIR / "supervisor.log")
+    sup_env = os.environ.copy()
+    sup_env["PYTHONUTF8"] = "1"
+    sup_env["PYTHONIOENCODING"] = "utf-8"
     kwargs: dict[str, Any] = {
         "stdout": sup_log,
         "stderr": subprocess.STDOUT,
         "cwd": str(_REPO_ROOT),
+        "env": sup_env,
     }
     if platform.system().lower() == "windows":
         kwargs["creationflags"] = (
@@ -945,11 +949,23 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 pass
     else:
         print("[Engine] Nessun engine.pid attivo trovato.")
+        lock_owner_alive = False
+        if LOCK_FILE.exists():
+            owner_pid, owner_ctime = _parse_lock_owner(LOCK_FILE)
+            if owner_pid is not None and _proc_matches(owner_pid, owner_ctime) is not None:
+                lock_owner_alive = True
+            else:
+                try:
+                    LOCK_FILE.unlink()
+                except Exception:
+                    pass
         if STOP_FILE.exists():
             try:
                 STOP_FILE.unlink()
             except Exception:
                 pass
+        if not lock_owner_alive and ADMIN_TOKEN_FILE.exists():
+            admin_tok_path = ADMIN_TOKEN_FILE
 
     if admin_tok_path and admin_tok_path.exists():
         try:
@@ -1077,6 +1093,8 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
     base_url = args.url.rstrip("/")
     chat_url = f"{base_url}/v1/chat/completions"
     runs = max(2, int(args.runs))
+    api_key = os.getenv("LLAMA_API_KEY", "").strip() or None
+    req_extra: dict[str, Any] = {"headers": {"Authorization": f"Bearer {api_key}"}} if api_key else {}
 
     print(f"=== Sistema One Benchmark ({chat_url}, {runs} run per profilo: 1 cold + {runs - 1} cached) ===")
     # 1. Warmup
@@ -1090,6 +1108,7 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
             "temperature": 0.0,
         },
         timeout=120.0,
+        **req_extra,
     ).raise_for_status()
 
     # Prompt di lunghezza approssimativa 200, 4k, 16k token (~4 char/token)
@@ -1126,6 +1145,7 @@ def _cmd_bench_impl(args: argparse.Namespace) -> int:
                     "temperature": 0.0,
                 },
                 timeout=300.0,
+                **req_extra,
             )
             resp.raise_for_status()
             elapsed = time.perf_counter() - t0
@@ -1446,8 +1466,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale llama-server")
 
     p_b = sub.add_parser("bench", parents=[common], help="Benchmark ripetibile (200 / 4k / 16k tok) con TTFT, tok/s e cache_n")
-    p_b.add_argument("--url", type=str, default="http://127.0.0.1:8081")
-    p_b.add_argument("--model", type=str, default="qwen4-35b-a3b")
+    p_b.add_argument("--url", type=str, default="http://127.0.0.1:4000")
+    p_b.add_argument("--model", type=str, default="sysrouter/auto")
     p_b.add_argument("--runs", type=int, default=3)
     p_b.add_argument("--no-gate", action="store_true", help="Restituisce exit code 0 anche se un gate Q4 fallisce")
 

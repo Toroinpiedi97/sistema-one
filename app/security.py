@@ -43,9 +43,20 @@ def write_secret_file(path: Path, value: str) -> Path:
     """Scrive un segreto su disco in modo atomico con permessi restrittivi (0600 su POSIX, ACL utente su Windows)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(value.strip() + "\n", encoding="utf-8")
+    content = value.strip() + "\n"
     if platform.system().lower() != "windows":
-        os.chmod(tmp, 0o600)
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(content)
+        except Exception:
+            try:
+                tmp.unlink()
+            except Exception:
+                pass
+            raise
+    else:
+        tmp.write_text(content, encoding="utf-8")
     os.replace(tmp, path)
     if platform.system().lower() == "windows":
         try:
@@ -77,11 +88,10 @@ def require_admin_auth(
     2. Rifiuta Origin cross-site da browser.
     3. Richiede Bearer token da env o .runtime/admin.token (fail-closed se assente).
     """
-    host_header = request.headers.get("host", "")
-    if host_header:
-        hostname = _extract_hostname(host_header)
-        if hostname not in _LOOPBACK_HOSTS and hostname != "testserver":
-            raise HTTPException(status_code=403, detail="Host non consentito per endpoint admin")
+    host_header = request.headers.get("host", "").strip()
+    hostname = _extract_hostname(host_header) if host_header else ""
+    if hostname not in _LOOPBACK_HOSTS and hostname != "testserver":
+        raise HTTPException(status_code=403, detail="Host non consentito per endpoint admin")
 
     if origin:
         parsed = urlparse(origin)

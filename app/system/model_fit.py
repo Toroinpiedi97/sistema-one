@@ -127,9 +127,10 @@ def estimate_model_fit(
     if ram_headroom_gib < 2.0 or (commit_avail_gib is not None and commit_avail_gib < estimated_host_ram_gib):
         fit_label = "no_fit"
         fit_text = "Non entra / Rischio OOM"
-        warnings.append(
-            f"RAM residua stimata {ram_headroom_gib:.1f} GiB (< 2.0 GiB di sicurezza) su {variant_name}"
-        )
+        if ram_headroom_gib < 2.0:
+            warnings.append(
+                f"RAM residua stimata {ram_headroom_gib:.1f} GiB (< 2.0 GiB di sicurezza) su {variant_name}"
+            )
     elif ram_headroom_gib < 4.5 or warnings:
         fit_label = "tight"
         fit_text = "Stretto"

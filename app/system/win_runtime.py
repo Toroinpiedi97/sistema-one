@@ -430,6 +430,10 @@ class KeepAwake:
             self.release()
 
     def close(self) -> None:
+        try:
+            atexit.unregister(self.close)
+        except Exception:
+            pass
         with self._cond:
             self._closed = True
             self._count = 0
