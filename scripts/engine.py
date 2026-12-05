@@ -901,6 +901,10 @@ def cmd_up(args: argparse.Namespace) -> int:
         )
         return 1
 
+    pid_deadline = time.monotonic() + 5.0
+    while not PID_FILE.exists() and sup_proc.poll() is None and time.monotonic() < pid_deadline:
+        time.sleep(0.05)
+
     endpoint = f"http://{llama_host}:{llama_port}/v1" if args.direct else f"http://{router_cfg.host}:{router_cfg.port}/v1"
     print(f"[Engine] PRONTO -> {endpoint}")
     return 0
