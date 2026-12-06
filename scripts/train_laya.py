@@ -178,9 +178,11 @@ def split_unique_train_calib(
         calib_unique.extend(cls_items[:n_cal])
         train_unique.extend(cls_items[n_cal:])
 
+    has_weak = any(not item.get("is_gold") for item in train_unique)
+    effective_gold_weight = max(1, gold_weight) if has_weak else 1
     weighted_train: list[dict[str, Any]] = []
     for item in train_unique:
-        reps = max(1, gold_weight) if item.get("is_gold") else 1
+        reps = effective_gold_weight if item.get("is_gold") else 1
         weighted_train.extend([item] * reps)
     rng.shuffle(weighted_train)
     return weighted_train, calib_unique, len(by_state)
