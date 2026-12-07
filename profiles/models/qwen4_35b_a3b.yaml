@@ -3,7 +3,7 @@
 # e avvia con: python scripts/engine.py up --preset profiles/models/<nome>.yaml
 
 name: "qwen4-35b-a3b"
-default_variant: "iq4_xs"
+default_variant: "q5_k_m"
 models_dir: "models/gguf"
 min_llama_build: 12969
 llama_host: "127.0.0.1"

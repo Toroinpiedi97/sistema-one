@@ -13,7 +13,8 @@ from scripts import engine, setup_model
 
 def test_qwen4_preset_is_valid_and_safe() -> None:
     preset = setup_model.load_preset(setup_model.DEFAULT_PRESET)
-    assert preset["default_variant"] == "iq4_xs"
+    assert preset["default_variant"] == "q5_k_m"
+    assert "q5_k_m" in preset["variants"]
     assert "iq4_xs" in preset["variants"]
     assert "q4_k_m" in preset["variants"]
     assert "base_iq4_xs" in preset["variants"]

@@ -106,9 +106,9 @@ def test_auto_detect_installed_variant_after_replace(tmp_path: Path) -> None:
     rt_dir = tmp_path / "rt"
     rt_dir.mkdir()
 
-    # Nessun file GGUF presente -> default iq4_xs (non installato) -> suggerisce model_iq4_xs
+    # Nessun file GGUF presente -> default q5_k_m (non installato) -> suggerisce model_iq4_xs
     empty_info = detect_installed_variants(DEFAULT_PRESET, models_dir_override=models_dir)
-    assert empty_info["active_variant"] == "iq4_xs"
+    assert empty_info["active_variant"] == "q5_k_m"
     assert empty_info["active_variant_installed"] is False
 
     state_empty = get_system_state(DEFAULT_PRESET, runtime_dir=rt_dir, models_dir_override=models_dir)

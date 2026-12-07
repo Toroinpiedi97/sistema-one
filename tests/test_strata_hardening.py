@@ -295,7 +295,7 @@ def test_control_recipes_gpu_snapshot_bugfix_and_model_fit(
     assert st["gpu"]["vram_free_mib"] == 10788
     assert st["gpu"]["vram_total_mib"] == 12288
     assert st["gpu"]["temp_c"] == 55
-    assert st["model_fit"]["variant"] == "iq4_xs"
+    assert st["model_fit"]["variant"] == "q5_k_m"
     assert all("fit" in v for v in st["variants"])
 
     # Quando available=False, state["gpu"] deve essere None (non valori 0 fittizi)
