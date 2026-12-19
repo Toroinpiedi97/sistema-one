@@ -327,6 +327,58 @@ class OptimizerConfig(BaseModel):
     )
 
 
+class CloudBrainConfig(BaseModel):
+    """Configurazione di un modello di ricerca/compilazione su NVIDIA Build (NIM Free)."""
+
+    model: str
+    max_tokens: int = Field(default=2048, ge=128, le=16384)
+    timeout_s: float = Field(default=90.0, gt=1.0, le=600.0)
+    temperature: float | None = Field(default=0.2, ge=0.0, le=2.0)
+    omit_sampling_params: bool = False
+    extra_body: dict[str, Any] = Field(default_factory=dict)
+
+
+class OrchestratorConfig(BaseModel):
+    """Orchestratore ibrido: Laya CPU -> NVIDIA Build Free (Nemotron/Kimi) -> Staged Packet -> Qwen4 Locale."""
+
+    enabled: bool = True
+    jobs_db_path: str = ".runtime/orchestrator_jobs.db"
+    local_model_profile: str = "qwen4-35b-a3b"
+    nvidia_base_url: str = "https://integrate.api.nvidia.com/v1"
+    nvidia_api_key: str = ""
+    nemotron: CloudBrainConfig = Field(
+        default_factory=lambda: CloudBrainConfig(
+            model="nvidia/nemotron-3-ultra-550b-a55b",
+            max_tokens=2048,
+            timeout_s=90.0,
+            temperature=0.2,
+            omit_sampling_params=False,
+        )
+    )
+    kimi: CloudBrainConfig = Field(
+        default_factory=lambda: CloudBrainConfig(
+            model="moonshotai/kimi-k3.1-pro",
+            max_tokens=2500,
+            timeout_s=120.0,
+            temperature=None,
+            omit_sampling_params=True,
+        )
+    )
+    auto_skip_cloud_on_trivial: bool = True
+    redact_local_packets: bool = True
+    privacy_force_local_tags: list[str] = Field(
+        default_factory=lambda: ["redteam", "pentest", "local-only", "secret-scan"]
+    )
+    pinned_forbidden_actions: list[str] = Field(
+        default_factory=lambda: [
+            "Never expose .env files, API keys, tokens, or private credentials.",
+            "Never run destructive commands outside the explicit task scope.",
+            "Never introduce unrequested external dependencies.",
+            "Never silently swallow exceptions or skip required error handling.",
+        ]
+    )
+
+
 class RouterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
@@ -346,6 +398,7 @@ class RouterConfig(BaseModel):
     session: SessionConfig = Field(default_factory=SessionConfig)
     consult: ConsultConfig = Field(default_factory=ConsultConfig)
     pruning: PruningConfig = Field(default_factory=PruningConfig)
+    orchestrator: OrchestratorConfig = Field(default_factory=OrchestratorConfig)
     architect_keywords: list[str] = Field(default_factory=list)
     tiers: dict[TierName, TierConfig]
 

@@ -1,0 +1,159 @@
+# =============================================================================
+# Sistema One — Profilo IBRIDO NVIDIA Build Free + OpenUncensored Qwen4-35B-A3B
+# Hardware: HP Omen Max AI (RTX 5070 Ti 12 GB VRAM · 32 GB RAM · Ryzen AI 9)
+#
+# Flusso:
+#   1. Laya (CPU, 0 MB VRAM) smista la richiesta e calibra thinking_budget_tokens
+#   2. NVIDIA Build Free (Nemotron di default, Kimi su deep/failover 429) fa la
+#      ricerca pesante e compila un pacchetto su misura per Qwen4-35B-A3B
+#   3. L'utente legge il piano in chat e dice "procedi"
+#   4. Sistema One inietta il pacchetto nel modello locale uncensored su :8081
+#      senza toccare la VRAM durante la fase cloud e preservando la prefix cache
+# =============================================================================
+host: "127.0.0.1"
+port: 4000
+routing_mode: "unified"
+virtual_model_name: "sysrouter/auto"
+
+shadow_mode: false
+sqlite_path: "sysrouter_telemetry.db"
+store_probe_for_training: true
+tps_alert_threshold: 20.0
+
+system1:
+  enabled: true
+  engine: "laya"
+  laya_endpoint: null
+  laya_model: "convaiinnovations/laya"
+  laya_subfolder: "multilingual"
+  laya_checkpoint_path: "models/laya_router"
+  laya_calibration_path: "models/laya_calibration.json"
+  laya_warmup_on_start: true
+  laya_device: "cpu"
+  laya_cpu_threads: 4
+  bootstrap_seeds_path: "seeds/laya_bootstrap_it_en.jsonl"
+  retrain_min_labeled_samples: 300
+  timeout_s: 3.0
+  abstain_margin: 0.12
+  error_severity_threshold: 0.65
+
+thinking_budget:
+  # Controllo cache-safe lato sampler per OpenUncensored Qwen4-35B-A3B (Gated DeltaNet)
+  enabled: true
+  trivial_tokens: 0
+  standard_tokens: 1024
+  deep_tokens: -1
+
+unified_rules:
+  enabled: true
+  trivial_max_chars: 180
+  deep_min_chars: 700
+  deep_min_files: 3
+  deep_min_code_blocks: 2
+  deep_min_err_streak: 2
+  overrouted_min_thinking_tokens: 1000
+  overrouted_max_output_tokens: 150
+
+tool_trimming:
+  enabled: false
+  cache_safe_session_lock: true
+  allow_drop_on_short_turns: 0
+
+output_budget:
+  enabled: false
+  apply_max_tokens_cap: false
+  trivial_max_tokens: null
+  standard_max_tokens: null
+  worker_think_max_tokens: null
+  deep_max_tokens: null
+  thinking_override: "auto"
+  strip_stray_think_when_disabled: true
+
+optimizer:
+  enabled: true
+  auto_optimize_on_start: false
+  state_file: ".runtime/ai_focus_state.json"
+  default_action: "throttle"
+  min_free_vram_mb: 9500
+  min_free_ram_mb: 10000
+  boost_llm_priority: true
+
+residency:
+  evict_worker_on_architect: false
+  evict_worker_on_consult: false
+
+session:
+  max_sessions: 128
+  ttl_s: 7200.0
+  failure_threshold: 2
+  clean_turns_to_demote: 3
+  error_patterns:
+    - "Traceback \\(most recent call last\\)"
+    - "(?m)^FAILED\\s+"
+    - "(?i)(AssertionError|ModuleNotFoundError|ImportError|AttributeError|TypeError|SyntaxError|ValidationError|RecursionError|TimeoutError)"
+    - "TS\\d{4}:"
+    - "(?i)exit code:\\s*[1-9]\\d*"
+
+consult:
+  enabled: false
+
+pruning:
+  # OFF su Gated DeltaNet: preserva lo stato ricorrente della KV cache
+  enabled: false
+
+orchestrator:
+  enabled: true
+  jobs_db_path: ".runtime/orchestrator_jobs.db"
+  local_model_profile: "qwen4-35b-a3b"
+  nvidia_base_url: "${NVIDIA_BASE_URL:-https://integrate.api.nvidia.com/v1}"
+  nvidia_api_key: "${NVIDIA_API_KEY:-}"
+  auto_skip_cloud_on_trivial: true
+  redact_local_packets: true
+  nemotron:
+    model: "${NVIDIA_NEMOTRON_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}"
+    max_tokens: 2048
+    timeout_s: 90.0
+    temperature: 0.2
+    omit_sampling_params: false
+  kimi:
+    model: "${NVIDIA_KIMI_MODEL:-moonshotai/kimi-k3.1-pro}"
+    max_tokens: 2500
+    timeout_s: 120.0
+    temperature: null
+    omit_sampling_params: true
+  privacy_force_local_tags:
+    - "redteam"
+    - "pentest"
+    - "local-only"
+    - "secret-scan"
+  pinned_forbidden_actions:
+    - "Never expose .env files, API keys, tokens, or private credentials."
+    - "Never run destructive commands outside the explicit task scope."
+    - "Never introduce unrequested external dependencies."
+    - "Never silently swallow exceptions or skip required error handling."
+
+architect_keywords:
+  - "architettura"
+  - "architecture"
+  - "refactor"
+  - "race condition"
+  - "deadlock"
+  - "memory leak"
+  - "security"
+  - "vulnerabilit"
+  - "root cause"
+  - "ottimizza"
+  - "progetta"
+  - "design pattern"
+  - "concorrenza"
+
+tiers:
+  worker_fast:
+    backend: "llama_cpp"
+    base_url: "${LLAMA_SERVER_URL:-http://127.0.0.1:8081/v1}"
+    model: "${LLAMA_MODEL_NAME:-qwen4-35b-a3b}"
+    api_key: "${LLAMA_API_KEY:-local}"
+    num_ctx: 32768
+    timeout_s: 300.0
+    is_local: true
+    thinking_param_mode: "none"
