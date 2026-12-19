@@ -21,6 +21,9 @@ from app.config import (
     System1Engine,
     ThinkingOverrideMode,
 )
+from app.orchestrator.api import create_orchestrator_router
+from app.orchestrator.service import HybridOrchestrator
+from app.orchestrator.store import StagedJobStore
 from app.router.consult import ArchitectConsultant
 from app.router.heuristics import apply_output_budget, apply_thinking_override, evaluate_tier0
 from app.router.inspector import is_sidecar_request
@@ -94,12 +97,15 @@ residency: ResidencyManager
 system1: System1Classifier
 consultant: ArchitectConsultant
 proxy: InferenceProxy
+job_store: StagedJobStore
+orchestrator: HybridOrchestrator
 keep_awake: KeepAwake | None = None
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    global http_client, residency, system1, consultant, proxy, keep_awake
+    global http_client, residency, system1, consultant, proxy, job_store, orchestrator, keep_awake
+    telemetry.ensure_open()
     http_client = httpx.AsyncClient(limits=httpx.Limits(max_connections=40, max_keepalive_connections=20))
     residency = ResidencyManager(http_client)
     system1 = System1Classifier(http_client)
@@ -117,6 +123,18 @@ async def lifespan(_: FastAPI):
     )
 
     cfg = cfg_manager.current
+    job_store = StagedJobStore(cfg.orchestrator.jobs_db_path)
+    recovered = await job_store.recover_orphaned_running(time.time())
+    if recovered:
+        logger.warning("Ripristinati %d job orchestrator rimasti in stato RUNNING -> FAILED.", recovered)
+    orch_sessions = SessionStore(cfg.session)
+    orchestrator = HybridOrchestrator(
+        http_client=http_client,
+        system1=system1,
+        sessions=orch_sessions,
+        store=job_store,
+        get_thinking_override=live_ring.get_thinking_override,
+    )
     if cfg.optimizer.enabled:
         if cfg.optimizer.auto_optimize_on_start:
             opt_res = await asyncio.to_thread(optimizer.optimize, cfg.optimizer, dry_run=False)
@@ -155,6 +173,7 @@ async def lifespan(_: FastAPI):
     await asyncio.to_thread(optimizer.restore)
     if keep_awake is not None:
         keep_awake.close()
+    job_store.close()
     await http_client.aclose()
     telemetry.close()
 
@@ -382,11 +401,20 @@ async def export_training(limit: int = Query(default=500, ge=1, le=5000)) -> dic
 
 @admin_router.post("/reload")
 async def reload_config() -> dict[str, Any]:
+    global job_store
     old_cfg, new_cfg = cfg_manager.reload()
     sessions.update_config(new_cfg.session)
     system1.reset_cached_model()
     live_ring.set_context_limit(_resolve_context_limit(new_cfg))
     live_ring.set_thinking_override(new_cfg.output_budget.thinking_override.value)
+    if new_cfg.orchestrator.jobs_db_path != old_cfg.orchestrator.jobs_db_path:
+        old_store = job_store
+        new_store = StagedJobStore(new_cfg.orchestrator.jobs_db_path)
+        await new_store.recover_orphaned_running(time.time())
+        orchestrator.update_store(new_store)
+        job_store = new_store
+        old_store.close()
+        logger.info("Orchestrator job_store ricaricato su %s", new_cfg.orchestrator.jobs_db_path)
 
     if (
         old_cfg.system1.enabled
@@ -474,4 +502,8 @@ async def set_thinking_mode(body: ThinkingModeRequest) -> dict[str, Any]:
 
 
 app.include_router(admin_router)
-
+orchestrator_router = create_orchestrator_router(
+    get_orchestrator=lambda: orchestrator,
+    get_config=lambda: cfg_manager.current,
+)
+app.include_router(orchestrator_router)

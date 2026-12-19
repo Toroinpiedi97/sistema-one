@@ -10,14 +10,26 @@ from typing import Any
 
 from app.schemas import RouteDecision
 
-_SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
-    (re.compile(r"\beyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{8,}\b"), "[REDACTED_JWT]"),
-    (re.compile(r"\b(sk-(?:proj-|or-v1-)?[A-Za-z0-9_\-]{16,})\b"), "[REDACTED_KEY]"),
-    (re.compile(r"\b(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "[REDACTED_GH]"),
-    (re.compile(r"\b(AIza[0-9A-Za-z_\-]{20,})\b"), "[REDACTED_GOOGLE]"),
+SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("bearer_secret", re.compile(r"(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE)),
+    ("jwt_token", re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_\-])")),
+    ("nvidia_api_key", re.compile(r"(?<![A-Za-z0-9])nvapi-[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])")),
+    ("api_key", re.compile(r"(?<![A-Za-z0-9])(?:sk-(?:proj-|or-v1-)?|rk_live_|pk_live_)[A-Za-z0-9_\-]{16,}(?![A-Za-z0-9_\-])")),
+    ("github_token", re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,})(?![A-Za-z0-9_])")),
+    ("google_key", re.compile(r"(?<![A-Za-z0-9])AIza[0-9A-Za-z_\-]{20,}(?![A-Za-z0-9_\-])")),
+    ("private_key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)?")),
+)
+
+_SECRET_REPLACEMENTS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"(?<![A-Za-z0-9])Bearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE), "Bearer [REDACTED]"),
+    (re.compile(r"(?<![A-Za-z0-9])eyJ[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{8,}(?![A-Za-z0-9_\-])"), "[REDACTED_JWT]"),
+    (re.compile(r"(?<![A-Za-z0-9])(nvapi-[A-Za-z0-9_\-]{16,})(?![A-Za-z0-9_\-])"), "[REDACTED_NVIDIA_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])((?:sk-(?:proj-|or-v1-)?|rk_live_|pk_live_)[A-Za-z0-9_\-]{16,})(?![A-Za-z0-9_\-])"), "[REDACTED_KEY]"),
+    (re.compile(r"(?<![A-Za-z0-9])((?:gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}))(?![A-Za-z0-9_])"), "[REDACTED_GH]"),
+    (re.compile(r"(?<![A-Za-z0-9])(AIza[0-9A-Za-z_\-]{20,})(?![A-Za-z0-9_\-])"), "[REDACTED_GOOGLE]"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)?"), "[REDACTED_PRIVATE_KEY]"),
     (re.compile(r"(https?://[^/\s:@]+:)([^/\s@]+)(@)"), r"\1[REDACTED]\3"),
-]
+)
 
 _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("probe_snippet", "TEXT"),
@@ -46,9 +58,9 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
 
 
 def redact_secrets(text: str) -> str:
-    """Oscura API key, JWT, Bearer token e password negli URL prima della persistenza su SQLite."""
+    """Oscura API key, JWT, Bearer token, private key e password negli URL prima della persistenza su SQLite."""
     out = text
-    for pattern, replacement in _SECRET_PATTERNS:
+    for pattern, replacement in _SECRET_REPLACEMENTS:
         out = pattern.sub(replacement, out)
     return out
 
@@ -57,73 +69,77 @@ class TelemetryDB:
     def __init__(self, db_path: str) -> None:
         self._db_path = db_path
         self._lock = threading.Lock()
+        self._closed = False
         self._conn = sqlite3.connect(db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
-            self._conn.execute("PRAGMA synchronous=NORMAL;")
-            self._conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS routing_events (
-                    request_id TEXT PRIMARY KEY,
-                    ts REAL NOT NULL,
-                    session_key TEXT NOT NULL,
-                    decided_tier TEXT NOT NULL,
-                    executed_tier TEXT NOT NULL,
-                    mode TEXT NOT NULL,
-                    source TEXT NOT NULL,
-                    shadow_active INTEGER NOT NULL,
-                    p_architect REAL,
-                    complexity TEXT NOT NULL DEFAULT 'standard',
-                    tool_profile TEXT NOT NULL DEFAULT 'full',
-                    pruning_level TEXT NOT NULL DEFAULT 'epoch_standard',
-                    thinking_enabled INTEGER NOT NULL DEFAULT 0,
-                    thinking_budget_tokens INTEGER,
-                    abstained INTEGER NOT NULL DEFAULT 0,
-                    is_manual_override INTEGER NOT NULL DEFAULT 0,
-                    gold_label TEXT,
-                    system1_backend TEXT,
-                    system1_latency_ms REAL,
-                    system1_scores_json TEXT,
-                    baseline_effort TEXT,
-                    shadow_effort TEXT,
-                    router_latency_ms REAL NOT NULL,
-                    consult_latency_ms REAL NOT NULL,
-                    ttft_ms REAL,
-                    total_latency_ms REAL,
-                    prompt_tokens_est INTEGER NOT NULL,
-                    prompt_tokens_real INTEGER,
-                    cache_tokens INTEGER,
-                    decode_tps REAL,
-                    thinking_tokens INTEGER,
-                    output_tokens INTEGER,
-                    had_tool_calls INTEGER NOT NULL DEFAULT 0,
-                    likely_overrouted INTEGER NOT NULL DEFAULT 0,
-                    pruned_tokens INTEGER NOT NULL,
-                    saved_tool_tokens INTEGER NOT NULL DEFAULT 0,
-                    vram_switched INTEGER NOT NULL,
-                    fallback_used INTEGER NOT NULL DEFAULT 0,
-                    had_input_error INTEGER NOT NULL,
-                    outcome_status TEXT NOT NULL DEFAULT 'pending',
-                    next_turn_had_error INTEGER,
-                    next_turn_repeated_error INTEGER,
-                    reason TEXT NOT NULL,
-                    probe_snippet TEXT
-                );
-                """
-            )
-            cols = {
-                row["name"]
-                for row in self._conn.execute("PRAGMA table_info(routing_events);").fetchall()
-            }
-            for col_name, col_def in _MIGRATIONS:
-                if col_name not in cols:
-                    self._conn.execute(f"ALTER TABLE routing_events ADD COLUMN {col_name} {col_def};")
-            self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);")
-            self._conn.commit()
+            self._init_schema_unlocked()
+
+    def _init_schema_unlocked(self) -> None:
+        self._conn.execute("PRAGMA journal_mode=WAL;")
+        self._conn.execute("PRAGMA synchronous=NORMAL;")
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS routing_events (
+                request_id TEXT PRIMARY KEY,
+                ts REAL NOT NULL,
+                session_key TEXT NOT NULL,
+                decided_tier TEXT NOT NULL,
+                executed_tier TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                source TEXT NOT NULL,
+                shadow_active INTEGER NOT NULL,
+                p_architect REAL,
+                complexity TEXT NOT NULL DEFAULT 'standard',
+                tool_profile TEXT NOT NULL DEFAULT 'full',
+                pruning_level TEXT NOT NULL DEFAULT 'epoch_standard',
+                thinking_enabled INTEGER NOT NULL DEFAULT 0,
+                thinking_budget_tokens INTEGER,
+                abstained INTEGER NOT NULL DEFAULT 0,
+                is_manual_override INTEGER NOT NULL DEFAULT 0,
+                gold_label TEXT,
+                system1_backend TEXT,
+                system1_latency_ms REAL,
+                system1_scores_json TEXT,
+                baseline_effort TEXT,
+                shadow_effort TEXT,
+                router_latency_ms REAL NOT NULL,
+                consult_latency_ms REAL NOT NULL,
+                ttft_ms REAL,
+                total_latency_ms REAL,
+                prompt_tokens_est INTEGER NOT NULL,
+                prompt_tokens_real INTEGER,
+                cache_tokens INTEGER,
+                decode_tps REAL,
+                thinking_tokens INTEGER,
+                output_tokens INTEGER,
+                had_tool_calls INTEGER NOT NULL DEFAULT 0,
+                likely_overrouted INTEGER NOT NULL DEFAULT 0,
+                pruned_tokens INTEGER NOT NULL,
+                saved_tool_tokens INTEGER NOT NULL DEFAULT 0,
+                vram_switched INTEGER NOT NULL,
+                fallback_used INTEGER NOT NULL DEFAULT 0,
+                had_input_error INTEGER NOT NULL,
+                outcome_status TEXT NOT NULL DEFAULT 'pending',
+                next_turn_had_error INTEGER,
+                next_turn_repeated_error INTEGER,
+                reason TEXT NOT NULL,
+                probe_snippet TEXT
+            );
+            """
+        )
+        cols = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(routing_events);").fetchall()
+        }
+        for col_name, col_def in _MIGRATIONS:
+            if col_name not in cols:
+                self._conn.execute(f"ALTER TABLE routing_events ADD COLUMN {col_name} {col_def};")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);")
+        self._conn.commit()
 
     def _insert_sync(
         self,
@@ -482,6 +498,18 @@ class TelemetryDB:
     async def export_labeled_samples(self, limit: int = 500) -> list[dict[str, Any]]:
         return await asyncio.to_thread(self._export_labeled_sync, limit)
 
+    def ensure_open(self) -> None:
+        with self._lock:
+            if not self._closed:
+                return
+            self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema_unlocked()
+            self._closed = False
+
     def close(self) -> None:
         with self._lock:
+            if self._closed:
+                return
             self._conn.close()
+            self._closed = True

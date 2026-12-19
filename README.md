@@ -74,8 +74,30 @@ Endpoint API equivalenti sul router:
 
 ## Profili disponibili
 
-- `config.yaml` / `profiles/config.local.yaml`: 100% locale su HP Omen Max AI (Laya CPU + `gemma4:12b` Ollama + `Qwen3.8-Flash-Next` Colibri).
-- `profiles/config.hybrid.yaml`: ibrido opzionale (Worker locale + Architect cloud OpenRouter con `is_local: false`, zero swap VRAM).
+- `config.yaml` / `profiles/config.local.yaml`: 100% locale su HP Omen Max AI (Laya CPU + `OpenUncensored Qwen4-35B-A3B` su `llama-server`).
+- `profiles/config.nvidia_hybrid.yaml`: **Orchestratore Ibrido NVIDIA Build Free** (Laya CPU → Nemotron / Kimi gratis su `integrate.api.nvidia.com/v1` → pacchetto staged su misura per `OpenUncensored Qwen4-35B-A3B` → conferma `"procedi"` → esecuzione locale + audit bug).
+- `profiles/config.hybrid.yaml`: ibrido classico proxy OpenRouter (`is_local: false`, zero swap VRAM).
+
+## Orchestratore Ibrido (NVIDIA Build Free + Modello Locale Uncensored)
+
+Per scaricare ricerca e progettazione su **Nemotron** e **Kimi** (NVIDIA Build Free) e usare **Antigravity** solo come cabina di regia + controllo bug (consumo minimo di token):
+
+```bash
+# 1. Imposta in .env: SYSROUTER_ADMIN_TOKEN e NVIDIA_API_KEY (nvapi-...)
+export SYSROUTER_CONFIG=profiles/config.nvidia_hybrid.yaml
+./scripts/start.sh
+
+# 2. Delega ricerca cloud e prepara il pacchetto formattato per OpenUncensored Qwen4-35B-A3B
+python3 scripts/orchestrate.py plan "Analizza e progetta..." --brain auto
+
+# 3. Leggi il riepilogo (o --full per il payload compilato), eventualmente modifica, poi procedi:
+python3 scripts/orchestrate.py show <job_id> --full
+python3 scripts/orchestrate.py proceed <job_id>
+python3 scripts/orchestrate.py audit <job_id>
+```
+
+- **Server MCP locale per Antigravity** (zero dipendenze extra): `python3 scripts/mcp_server.py` (espone `s1_plan`, `s1_show_job`, `s1_edit_job`, `s1_proceed`, `s1_audit_job`, `s1_list_jobs`).
+- **Skill Antigravity pronta**: `docs/antigravity-skill/sistema-one-cockpit/SKILL.md`.
 
 ## Test
 
