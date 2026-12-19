@@ -1092,6 +1092,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("[Engine] Spento correttamente.")
 
 
+def _tail_log(path: Path, max_lines: int = 40) -> str:
+    """Ultime righe di un log per diagnosticare avvii falliti direttamente in console/CI."""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError as exc:
+        return f"[log non leggibile: {exc}]"
+    return "\n".join(lines[-max_lines:])
+
+
 def cmd_up(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
     raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
@@ -1189,6 +1198,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             f"ERRORE: avvio '{spec.name}' fallito. Controlla {LOGS_DIR / 'supervisor.log'}.",
             file=sys.stderr,
         )
+        print(_tail_log(LOGS_DIR / "supervisor.log"), file=sys.stderr)
         return 1
 
     pid_deadline = time.monotonic() + 5.0
