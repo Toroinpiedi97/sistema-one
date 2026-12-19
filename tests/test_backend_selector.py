@@ -829,3 +829,13 @@ def test_review_fixes_regression(monkeypatch: pytest.MonkeyPatch, capsys: pytest
     )
     assert called is False
 
+
+
+def test_rebase_backend_endpoints_follows_env_override_for_health_probe() -> None:
+    from app.backends.registry import load_backend_spec, rebase_backend_endpoints
+
+    spec = load_backend_spec("llamacpp")
+    moved = rebase_backend_endpoints(spec, "http://127.0.0.1:59999/v1")
+    assert moved.health_url.startswith("http://127.0.0.1:59999/")
+    assert moved.health_url.endswith(spec.health_url.split(str(spec.port), 1)[1])
+    assert rebase_backend_endpoints(spec, spec.base_url) is spec

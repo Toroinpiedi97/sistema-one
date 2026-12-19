@@ -431,7 +431,11 @@ class ConfigManager:
         return self._active_backend
 
     def _load(self) -> RouterConfig:
-        from app.backends.registry import apply_backend_to_router_config, resolve_active_backend
+        from app.backends.registry import (
+            apply_backend_to_router_config,
+            rebase_backend_endpoints,
+            resolve_active_backend,
+        )
 
         raw = yaml.safe_load(self._path.read_text(encoding="utf-8"))
         expanded = _expand_env_vars(raw)
@@ -440,6 +444,8 @@ class ConfigManager:
         self._active_backend = spec
         if spec is not None:
             cfg = apply_backend_to_router_config(cfg, spec)
+            worker_url = cfg.tiers[TierName.WORKER_FAST].base_url
+            self._active_backend = rebase_backend_endpoints(spec, worker_url)
         return cfg
 
     def reload(self) -> tuple[RouterConfig, RouterConfig]:

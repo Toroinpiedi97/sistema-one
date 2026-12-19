@@ -6,6 +6,7 @@ import re
 import stat
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 
@@ -128,6 +129,26 @@ def _merge_unique(existing: list[str], additions: tuple[str, ...]) -> list[str]:
             merged.append(clean)
             existing_low.add(clean.lower())
     return merged
+
+
+def _rebase_origin(url: str, origin_of: str) -> str:
+    target = urlsplit(origin_of)
+    parts = urlsplit(url)
+    return urlunsplit((target.scheme, target.netloc, parts.path, parts.query, parts.fragment))
+
+
+def rebase_backend_endpoints(spec: BackendSpec, effective_base_url: str) -> BackendSpec:
+    """Allinea base/health URL dello spec all'endpoint effettivo (override env di host/porta)."""
+    if urlsplit(effective_base_url).netloc == urlsplit(spec.base_url).netloc:
+        return spec
+    fallback = spec.fallback_health_url
+    return spec.model_copy(
+        update={
+            "base_url": effective_base_url,
+            "health_url": _rebase_origin(spec.health_url, effective_base_url),
+            "fallback_health_url": _rebase_origin(fallback, effective_base_url) if fallback else None,
+        }
+    )
 
 
 def apply_backend_to_router_config(
