@@ -10,8 +10,11 @@ from typing import Any
 import httpx
 import psutil
 
+from app.backends.registry import discover_backends
+from app.backends.spec import LaunchMode
 from app.config import ConfigManager
 from app.security import resolve_admin_token
+from app.system.backend_preflight import resolve_backend_binary
 from app.system.diagnostics import _RUNTIME_ARTIFACTS, _is_pid_alive, _is_port_free, _load_preset
 from app.system.model_fit import estimate_model_fit
 from app.system.model_shards import resolve_variant_files, variant_files_status
@@ -54,6 +57,30 @@ def _resolve_models_dir(preset: dict[str, Any], models_dir_override: Path | None
 def _resolve_router_config_path(preset: dict[str, Any]) -> Path:
     raw = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
     return raw if raw.is_absolute() else (_REPO_ROOT / raw)
+
+
+def list_available_engines_state() -> list[dict[str, Any]]:
+    """Restituisce l'elenco dinamico dei motori scoperti in backends/ per Control Center."""
+    out: list[dict[str, Any]] = []
+    for name, spec in discover_backends().items():
+        bin_path = resolve_backend_binary(spec)
+        out.append(
+            {
+                "name": name,
+                "display_name": spec.label,
+                "description": spec.description,
+                "launch_mode": spec.launch_mode.value,
+                "binary_name": spec.binary_name,
+                "binary_found": bool(bin_path),
+                "host": spec.host,
+                "port": spec.port,
+                "model_env_var": spec.model_env_var,
+                "min_free_ram_gb": spec.min_free_ram_gb,
+                "min_free_vram_gb": spec.min_free_vram_gb,
+                "reasoning_mode": spec.reasoning.mode.value,
+            }
+        )
+    return out
 
 
 def detect_installed_variants(
@@ -171,6 +198,7 @@ def get_system_state(
     runtime_dir: Path | None = None,
     models_dir_override: Path | None = None,
     commit_reader: Any | None = None,
+    selected_engine: str | None = None,
 ) -> dict[str, Any]:
     preset = _load_preset(preset_path)
     rt_dir = runtime_dir or Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime"))
@@ -181,10 +209,12 @@ def get_system_state(
         router_host = str(router_cfg.host or "127.0.0.1")
         router_port = int(router_cfg.port or 4000)
         virtual_model = str(router_cfg.virtual_model_name or "sysrouter/auto")
+        default_engine = str(router_cfg.active_backend or "llamacpp")
     else:
         router_host = "127.0.0.1"
         router_port = 4000
         virtual_model = "sysrouter/auto"
+        default_engine = "llamacpp"
 
     llama_host = str(preset.get("llama_host", "127.0.0.1"))
     llama_port = int(preset.get("llama_port", 8081))
@@ -205,8 +235,22 @@ def get_system_state(
     pid_alive = sup_alive or router_alive or llama_alive
 
     router_port_busy = not _is_port_free(router_host, router_port)
-    llama_port_busy = not _is_port_free(llama_host, llama_port)
     engine_running = pid_alive or router_port_busy
+
+    available_engines = list_available_engines_state()
+    engine_names = {e["name"] for e in available_engines}
+    running_engine = str(pid_data.get("engine") or "").strip() if engine_running else ""
+    active_engine = (
+        running_engine
+        if running_engine in engine_names
+        else (selected_engine if selected_engine in engine_names else (default_engine if default_engine in engine_names else "llamacpp"))
+    )
+    active_engine_meta = next((e for e in available_engines if e["name"] == active_engine), None)
+    active_launch_mode = str(active_engine_meta["launch_mode"]) if active_engine_meta else LaunchMode.PRESET_GGUF.value
+    if active_engine_meta is not None:
+        llama_host = str(active_engine_meta.get("host") or llama_host)
+        llama_port = int(active_engine_meta.get("port") or llama_port)
+    llama_port_busy = not _is_port_free(llama_host, llama_port)
 
     vm = psutil.virtual_memory()
     ram_free_gib = round(vm.available / (1024**3), 2)
@@ -260,7 +304,7 @@ def get_system_state(
     )
     runtime_artifacts = [name for name in _RUNTIME_ARTIFACTS if (rt_dir / name).exists()]
 
-    if not model_info["active_variant_installed"]:
+    if active_launch_mode == LaunchMode.PRESET_GGUF.value and not model_info["active_variant_installed"]:
         suggested_recipe_id = "model_iq4_xs"
     elif engine_running:
         suggested_recipe_id = "verify_quick"
@@ -272,6 +316,9 @@ def get_system_state(
     return {
         "preset_path": str(preset_path),
         "preset_name": str(preset.get("name", "qwen4-35b-a3b")),
+        "active_engine": active_engine,
+        "active_engine_launch_mode": active_launch_mode,
+        "available_engines": available_engines,
         "runtime_dir": str(rt_dir),
         "runtime_artifacts_present": runtime_artifacts,
         "engine_running": engine_running,
@@ -298,6 +345,8 @@ def build_recipes(
     preset_path: Path = DEFAULT_PRESET,
     *,
     active_variant: str | None = None,
+    active_engine: str | None = None,
+    launch_mode: str = "preset_gguf",
     router_base_url: str = "http://127.0.0.1:4000",
     virtual_model: str = "sysrouter/auto",
     models_dir_override: Path | None = None,
@@ -307,8 +356,9 @@ def build_recipes(
     if not variant:
         variant = detect_installed_variants(preset_path, models_dir_override=models_dir_override)["active_variant"]
 
-    eng_preset: list[str] = ["--preset", preset_str]
-    eng_global: list[str] = ["--preset", preset_str, "--variant", variant]
+    engine_name = (active_engine or "llamacpp").strip() or "llamacpp"
+    eng_preset: list[str] = ["--engine", engine_name, "--preset", preset_str]
+    eng_global: list[str] = ["--engine", engine_name, "--preset", preset_str, "--variant", variant]
     setup_preset: list[str] = ["--preset", preset_str]
     if models_dir_override is not None:
         m_str = str(models_dir_override)
@@ -317,11 +367,12 @@ def build_recipes(
         setup_preset.extend(["--models-dir", m_str])
 
     base_url = router_base_url.rstrip("/")
+    eng_label = f"{engine_name} · {variant}" if launch_mode == "preset_gguf" else engine_name
     return [
         Recipe(
             id="start_coding",
             section="now",
-            title=f"Avvia per Coding quotidiano ({variant})",
+            title=f"Avvia per Coding quotidiano ({eng_label})",
             description=(
                 "Esegue doctor pre-avvio e poi avvia il motore con Focus throttle, "
                 "GPU stock, auto-spegnimento 30m idle e stop automatico su batteria."
@@ -351,7 +402,7 @@ def build_recipes(
         Recipe(
             id="start_performance",
             section="now",
-            title=f"Avvia Massime Prestazioni ({variant})",
+            title=f"Avvia Massime Prestazioni ({eng_label})",
             description=(
                 "Esegue doctor e avvia a piena potenza (Focus suspend, GPU performance, "
                 "idle timeout 60m — consigliato con alimentatore collegato)."
@@ -380,7 +431,7 @@ def build_recipes(
         Recipe(
             id="start_quiet",
             section="now",
-            title=f"Avvia Silenzioso / Ventole Basse ({variant})",
+            title=f"Avvia Silenzioso / Ventole Basse ({eng_label})",
             description=(
                 "Esegue doctor e avvia con profilo GPU quiet, Focus throttle, "
                 "idle timeout 20m e stop su batteria."
@@ -412,7 +463,7 @@ def build_recipes(
             section="now",
             title="Spegni tutto e verifica che sia pulito",
             description=(
-                "Arresta llama-server e router, ripristina AI Focus e GPU, "
+                "Arresta backend e router, ripristina AI Focus e GPU, "
                 "poi esegue audit (.runtime pulito, zero segreti SQLite e KPI)."
             ),
             recommended_when="running",
@@ -425,9 +476,9 @@ def build_recipes(
         Recipe(
             id="doctor_full",
             section="verify",
-            title=f"Controllo pre-volo completo + SHA256 ({variant})",
+            title=f"Controllo pre-volo completo ({eng_label})",
             description=(
-                "Verifica build llama-server, integrità SHA256 del GGUF, porte libere, "
+                "Verifica binario backend, integrità modello, porte libere, "
                 ".runtime, RAM/VRAM, GPU e batteria senza avviare il motore."
             ),
             recommended_when="never",
@@ -460,6 +511,24 @@ def build_recipes(
                     "Soak test breve (10 turni)",
                     "engine",
                     (*eng_preset, "soak", "--url", base_url, "--model", virtual_model, "--turns", "10"),
+                ),
+            ),
+        ),
+        Recipe(
+            id="verify_contract",
+            section="verify",
+            title="Verifica contratto 4-tier + SSE + tool_calls",
+            description=(
+                "Testa @trivial, @std, worker_think, @deep, streaming SSE senza leakage <think> "
+                "e integrità JSON dei tool_calls sul backend attivo."
+            ),
+            recommended_when="never",
+            requires_engine="running",
+            steps=(
+                RecipeStep(
+                    "Verifica contratto backend",
+                    "engine",
+                    (*eng_preset, "contract", "--url", base_url, "--model", virtual_model),
                 ),
             ),
         ),
@@ -579,6 +648,8 @@ def build_recipes_for_state(
     recipes = build_recipes(
         resolved_preset,
         active_variant=str(state.get("active_variant") or ""),
+        active_engine=str(state.get("active_engine") or "llamacpp"),
+        launch_mode=str(state.get("active_engine_launch_mode") or "preset_gguf"),
         router_base_url=str(state.get("router_base_url") or "http://127.0.0.1:4000"),
         virtual_model=str(state.get("model_name") or "sysrouter/auto"),
         models_dir_override=models_dir_override,
@@ -604,12 +675,13 @@ def step_to_command(
 def check_recipe_precondition(recipe: Recipe, state: dict[str, Any]) -> tuple[bool, str | None]:
     running = bool(state.get("engine_running"))
     installed = bool(state.get("active_variant_installed"))
+    launch_mode = str(state.get("active_engine_launch_mode") or LaunchMode.PRESET_GGUF.value)
 
     if recipe.requires_engine == "stopped" and running:
         return False, "Richiede motore fermo (esegui prima 'Spegni tutto')."
     if recipe.requires_engine == "running" and not running:
         return False, "Richiede motore attivo (esegui prima una ricetta di avvio)."
-    if recipe.id.startswith("start_") and not installed:
+    if recipe.id.startswith("start_") and launch_mode == LaunchMode.PRESET_GGUF.value and not installed:
         return False, f"Modello {state.get('active_variant')} non trovato su disco (esegui prima Setup modello)."
     return True, None
 
@@ -618,10 +690,12 @@ def recipe_to_dict(recipe: Recipe, state: dict[str, Any]) -> dict[str, Any]:
     available, reason = check_recipe_precondition(recipe, state)
     running = bool(state.get("engine_running"))
     installed = bool(state.get("active_variant_installed"))
+    launch_mode = str(state.get("active_engine_launch_mode") or LaunchMode.PRESET_GGUF.value)
+    ready_to_start = installed or (launch_mode != LaunchMode.PRESET_GGUF.value)
     recommended = False
-    if recipe.recommended_when == "missing_model" and not installed:
+    if recipe.recommended_when == "missing_model" and not ready_to_start:
         recommended = True
-    elif recipe.recommended_when == "stopped" and installed and not running:
+    elif recipe.recommended_when == "stopped" and ready_to_start and not running:
         recommended = True
     elif recipe.recommended_when == "running" and running:
         recommended = True
@@ -645,3 +719,4 @@ def recipe_to_dict(recipe: Recipe, state: dict[str, Any]) -> dict[str, Any]:
             for st in recipe.steps
         ],
     }
+

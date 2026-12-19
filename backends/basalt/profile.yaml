@@ -1,0 +1,54 @@
+name: basalt
+display_name: "Basalt (NVIDIA Blackwell / CUDA)"
+description: "Motore CUDA locale per pack .basalt (NVFP4 / STQ-Trellis) con --ple-io direct e prefix-cache safe."
+launch_mode: script
+
+binary_name: basalt
+extra_process_names:
+  - basalt-vision
+binary_env_var: BASALT_BIN
+model_env_var: BASALT_MODEL
+config_env_var: BASALT_CONFIG
+api_key_env_var: LLAMA_API_KEY
+
+base_url: http://127.0.0.1:8081/v1
+health_url: http://127.0.0.1:8081/v1/models
+fallback_health_url: http://127.0.0.1:8081/health
+model_id: ${BASALT_ALIAS:-qwen4-35b-a3b}
+model_extensions:
+  - ".basalt"
+num_ctx: 32768
+
+min_free_ram_gb: 16.0
+min_free_vram_gb: 8.5
+startup_timeout_s: 120
+connect_timeout_s: 5.0
+read_timeout_s: 300.0
+
+# Prefix-cache safe su Qwen4 (Basalt serve/service_core.py):
+# - fixed_effort resta costante tra i turni per non modificare l'inizio del prompt
+# - reasoning_budget_tokens: 0 = illimitato in Basalt (non disabilitato!)
+# - sidecar invia esclusivamente reasoning_effort: "none" senza conflitti
+reasoning:
+  mode: reasoning_budget_tokens
+  fixed_effort: "high"
+  levels:
+    trivial: 64
+    standard: 1024
+    worker_think: 2048
+    deep: 0
+  unlimited_value: 0
+  disabled_value: 64
+  sidecar:
+    reasoning_effort: "none"
+
+# Evita HTTP 400 su parametri specifici llama.cpp o non supportati da Basalt
+strip_extra_params:
+  - cache_prompt
+  - slot_id
+  - n_predict
+  - mirostat
+
+strip_history_think_blocks: true
+forward_session_header: true
+is_local: true

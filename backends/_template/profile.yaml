@@ -1,0 +1,56 @@
+# Template per nuovi motori di inferenza in Sistema One.
+# Genera una cartella pronta con:
+#   python3 scripts/engine.py new-backend <nome> --binary <binario> --model-id <modello>
+# Le cartelle con prefisso "_" (come _template) vengono ignorate automaticamente dal discovery.
+
+name: __ENGINE_NAME__
+display_name: "__DISPLAY_NAME__"
+description: "Motore OpenAI-compatibile personalizzato per Sistema One."
+launch_mode: script
+
+binary_name: __BINARY_NAME__
+extra_process_names: []
+binary_env_var: __ENV_PREFIX___BIN
+model_env_var: __ENV_PREFIX___MODEL
+api_key_env_var: LLAMA_API_KEY
+
+base_url: http://127.0.0.1:8081/v1
+health_url: http://127.0.0.1:8081/v1/models
+fallback_health_url: http://127.0.0.1:8081/health
+model_id: __MODEL_ID__
+model_extensions: []
+num_ctx: 32768
+
+min_free_ram_gb: 16.0
+min_free_vram_gb: 8.5
+startup_timeout_s: 120
+connect_timeout_s: 5.0
+read_timeout_s: 300.0
+
+# Opzionale: comando di arresto dedicato se il motore avvia un demone separato (es. ["strata", "launch", "--stop"])
+stop_command: []
+stop_timeout_s: 15.0
+
+# Scegli la modalita supportata dal motore:
+#   reasoning_budget_tokens | thinking_budget_tokens | reasoning_effort | chat_template_kwargs | ollama_think | none
+reasoning:
+  mode: reasoning_effort
+  levels:
+    trivial: "none"
+    standard: "none"
+    worker_think: "low"
+    deep: "high"
+  unlimited_value: "high"
+  disabled_value: "none"
+  sidecar:
+    reasoning_effort: "none"
+
+# Chiavi non supportate da rimuovere prima dell'inoltro per evitare HTTP 400
+strip_extra_params:
+  - cache_prompt
+  - slot_id
+  - n_predict
+
+strip_history_think_blocks: true
+forward_session_header: true
+is_local: true

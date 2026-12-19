@@ -153,8 +153,27 @@ class ResidencyManager:
                 logger.warning("CMD release hook architect fallito: %s", exc)
         return False
 
-    async def health_check(self, cfg: RouterConfig) -> dict[str, Any]:
-        """Verifica lo stato dei backend configurati senza interrogare Ollama se non è in uso."""
+    async def _probe_backend_health(self, spec: Any) -> dict[str, Any]:
+        urls = [spec.health_url]
+        if spec.fallback_health_url and spec.fallback_health_url not in urls:
+            urls.append(spec.fallback_health_url)
+        last_status: int | None = None
+        last_url = urls[0]
+        for url in urls:
+            last_url = url
+            try:
+                resp = await self._client.get(url, timeout=2.0)
+                last_status = resp.status_code
+                if resp.status_code == 200:
+                    return {"reachable": True, "status_code": 200, "health_url": url}
+            except Exception:
+                continue
+        return {"reachable": False, "status_code": last_status, "health_url": last_url}
+
+    async def health_check(self, cfg: RouterConfig, active_backend: Any | None = None) -> dict[str, Any]:
+        """Verifica lo stato dei backend configurati tramite BackendSpec unificato."""
+        from app.backends.spec import spec_from_tier_config
+
         uses_ollama = any(tc.backend == BackendKind.OLLAMA for tc in cfg.tiers.values()) or (
             cfg.system1.enabled and cfg.system1.engine == System1Engine.OLLAMA_LOGPROBS
         )
@@ -171,15 +190,13 @@ class ResidencyManager:
             except Exception:
                 pass
 
-        llama_cpp_health: dict[str, Any] = {}
-        for t, tc in cfg.tiers.items():
-            if tc.backend == BackendKind.LLAMA_CPP:
-                base = tc.base_url.removesuffix("/v1").rstrip("/")
-                try:
-                    resp = await self._client.get(f"{base}/health", timeout=2.0)
-                    llama_cpp_health[t.value] = {"reachable": resp.status_code == 200, "status_code": resp.status_code}
-                except Exception:
-                    llama_cpp_health[t.value] = {"reachable": False, "status_code": None}
+        worker_cfg = cfg.tiers.get(TierName.WORKER_FAST)
+        probe_spec = active_backend or (
+            spec_from_tier_config(worker_cfg, cfg.thinking_budget)
+            if worker_cfg is not None and worker_cfg.backend != BackendKind.OLLAMA
+            else None
+        )
+        backend_probe = await self._probe_backend_health(probe_spec) if probe_spec is not None else None
 
         result: dict[str, Any] = {
             "routing_mode": cfg.routing_mode.value,
@@ -196,8 +213,20 @@ class ResidencyManager:
                 for t, tc in cfg.tiers.items()
             },
         }
-        if llama_cpp_health:
-            result["llama_cpp"] = llama_cpp_health
+        if probe_spec is not None and backend_probe is not None:
+            result["backend_health"] = {
+                "engine": probe_spec.name,
+                "binary_name": probe_spec.binary_name,
+                "model_id": probe_spec.model_id,
+                **backend_probe,
+            }
+            if worker_cfg is not None and worker_cfg.backend == BackendKind.LLAMA_CPP:
+                result["llama_cpp"] = {
+                    TierName.WORKER_FAST.value: {
+                        "reachable": backend_probe["reachable"],
+                        "status_code": backend_probe["status_code"],
+                    }
+                }
         return result
 
     @asynccontextmanager

@@ -1,0 +1,47 @@
+name: llamacpp
+display_name: "llama.cpp (llama-server GGUF)"
+description: "Motore GGUF locale con mmap pigro, Engram offload su CPU/NVMe e thinking_budget_tokens cache-safe."
+launch_mode: preset_gguf
+
+binary_name: llama-server
+extra_process_names:
+  - llama-cli
+binary_env_var: LLAMA_SERVER_BIN
+model_env_var: LLAMA_MODEL_PATH
+api_key_env_var: LLAMA_API_KEY
+
+base_url: http://127.0.0.1:8081/v1
+health_url: http://127.0.0.1:8081/health
+fallback_health_url: http://127.0.0.1:8081/v1/models
+model_id: ${LLAMA_MODEL_NAME:-qwen4-35b-a3b}
+model_extensions:
+  - ".gguf"
+num_ctx: 32768
+
+min_free_ram_gb: 16.0
+min_free_vram_gb: 8.5
+startup_timeout_s: 180
+connect_timeout_s: 5.0
+read_timeout_s: 300.0
+
+# Controllo cache-safe lato sampler su llama-server (0=OFF, N=cap, -1=illimitato)
+reasoning:
+  mode: thinking_budget_tokens
+  levels:
+    trivial: 0
+    standard: 1024
+    worker_think: 2048
+    deep: -1
+  unlimited_value: -1
+  disabled_value: 0
+  sidecar:
+    thinking_budget_tokens: 0
+
+# Protegge lo slot -np 1 Gated DeltaNet dalla sovrascrittura dei sidecar IDE
+sidecar_extra_params:
+  cache_prompt: false
+
+strip_extra_params: []
+strip_history_think_blocks: true
+forward_session_header: false
+is_local: true

@@ -10,8 +10,6 @@ from fastapi.testclient import TestClient
 from app.config import (
     BackendKind,
     ConfigManager,
-    OptimizerAction,
-    OptimizerConfig,
     RouterConfig,
     RoutingMode,
     SessionConfig,

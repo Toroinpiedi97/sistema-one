@@ -12,9 +12,7 @@ Comandi:
 from __future__ import annotations
 
 import argparse
-import ctypes
 import json
-import logging
 import os
 import platform
 import re
@@ -40,8 +38,21 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
+from app.backends.registry import (
+    apply_backend_to_router_config,
+    discover_backends,
+    load_backend_spec,
+    scaffold_backend,
+)
+from app.backends.spec import BackendSpec, LaunchMode
 from app.config import ConfigManager, OptimizerAction
 from app.security import resolve_admin_token, write_secret_file
+from app.system.backend_preflight import (
+    build_launcher_command,
+    resolve_backend_binary,
+    run_backend_preflight,
+    run_backend_stop_command,
+)
 from app.system.diagnostics import (
     find_unsafe_mtp_depth,
     print_audit_report,
@@ -66,6 +77,7 @@ from app.system.win_runtime import (
     get_windows_commit_status,
 )
 from scripts.setup_model import DEFAULT_PRESET, load_preset, resolve_variant
+from scripts.test_backend_contract import run_contract_suite
 
 RUNTIME_DIR = Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime"))
 LOGS_DIR = Path(os.getenv("SYSROUTER_LOGS_DIR") or str(_REPO_ROOT / "logs"))
@@ -73,6 +85,7 @@ PID_FILE = RUNTIME_DIR / "engine.pid"
 LOCK_FILE = RUNTIME_DIR / "engine.lock"
 STOP_FILE = RUNTIME_DIR / "engine.stop"
 ADMIN_TOKEN_FILE = RUNTIME_DIR / "admin.token"
+BACKEND_API_KEY_FILE = RUNTIME_DIR / "backend_api.key"
 GPU_STATE_FILE = RUNTIME_DIR / "gpu_state.json"
 
 
@@ -360,18 +373,40 @@ def _wait_health(
     timeout_s: float = 180.0,
     proc: subprocess.Popen[Any] | None = None,
 ) -> bool:
+    return _wait_health_urls((url,), timeout_s=timeout_s, proc=proc)
+
+
+def _wait_health_urls(
+    urls: tuple[str, ...] | list[str],
+    timeout_s: float = 180.0,
+    proc: subprocess.Popen[Any] | None = None,
+) -> bool:
+    clean_urls = [u for u in urls if u]
+    if not clean_urls:
+        return False
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
         if proc is not None and proc.poll() is not None:
             return False
-        try:
-            resp = httpx.get(url, timeout=2.0)
-            if resp.status_code == 200:
-                return True
-        except Exception:
-            pass
+        for url in clean_urls:
+            try:
+                resp = httpx.get(url, timeout=2.0)
+                if resp.status_code == 200:
+                    return True
+            except Exception:
+                continue
         time.sleep(0.2)
     return False
+
+
+def _resolve_engine_spec(engine_arg: str | None, router_cfg: Any) -> BackendSpec:
+    chosen = (
+        (engine_arg or "").strip()
+        or os.getenv("SYSROUTER_ENGINE", "").strip()
+        or str(getattr(router_cfg, "active_backend", "") or "").strip()
+        or "llamacpp"
+    )
+    return load_backend_spec(chosen)
 
 
 def _stop_subprocess(proc: subprocess.Popen[Any] | None, timeout_s: float = 10.0) -> None:
@@ -632,20 +667,48 @@ def _rank_tune_results(
     return valid
 
 
+def _prepare_backend_launch(
+    args: argparse.Namespace,
+    preset: dict[str, Any],
+    spec: BackendSpec,
+) -> tuple[list[str], str, tuple[str, ...], int, str, Path | None]:
+    """Prepara comando, URL, health URLs e contesto per qualsiasi backend secondo spec.launch_mode."""
+    use_script = bool(getattr(args, "use_backend_script", False)) or spec.launch_mode == LaunchMode.SCRIPT
+    if not use_script:
+        cmd, model_path, chosen_variant = build_llama_command(
+            preset,
+            args.variant,
+            llama_bin=args.llama_bin,
+            models_dir_override=args.models_dir,
+            slot_save_dir=getattr(args, "slot_save_dir", None),
+        )
+        ctx_size = _extract_ctx_size(cmd, default=spec.num_ctx)
+        host = str(preset.get("llama_host", spec.host))
+        port = int(preset.get("llama_port", spec.port))
+        base_url = f"http://{host}:{port}"
+        health_urls = (f"{base_url}/health", f"{base_url}/v1/models")
+        return cmd, base_url, health_urls, ctx_size, chosen_variant, model_path
+
+    cmd = build_launcher_command(spec)
+    base_url = spec.base_url.removesuffix("/v1").rstrip("/")
+    urls = [spec.health_url]
+    if spec.fallback_health_url and spec.fallback_health_url not in urls:
+        urls.append(spec.fallback_health_url)
+    return cmd, base_url, tuple(urls), int(spec.num_ctx), spec.model_id, None
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
-    slot_save_dir = getattr(args, "slot_save_dir", None)
-    llama_cmd, model_path, chosen_variant = build_llama_command(
-        preset,
-        args.variant,
-        llama_bin=args.llama_bin,
-        models_dir_override=args.models_dir,
-        slot_save_dir=slot_save_dir,
-    )
-    ctx_size = _extract_ctx_size(llama_cmd, default=32768)
     raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
     router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
     router_cfg = ConfigManager(router_cfg_path).current
+    spec = _resolve_engine_spec(getattr(args, "engine", None), router_cfg)
+    router_cfg = apply_backend_to_router_config(router_cfg, spec)
+
+    backend_cmd, backend_url, health_urls, ctx_size, chosen_variant, model_path = _prepare_backend_launch(
+        args, preset, spec
+    )
+    use_script = model_path is None
 
     existing = _read_pid_state()
     if existing and _proc_matches(existing.get("supervisor_pid"), existing.get("supervisor_create_time")):
@@ -662,6 +725,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     focus_active = False
     gpu_profile_applied = False
     admin_token_created = False
+    api_key_file_created = False
     disable_power_throttling()
     job = WindowsJobController()
     llama_proc: subprocess.Popen[Any] | None = None
@@ -671,7 +735,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     stopping = False
     warmup_stop_event = threading.Event()
 
-    def _handle_stop(signum: int, _frame: Any) -> None:
+    def _handle_stop(_signum: int, _frame: Any) -> None:
         nonlocal stopping
         stopping = True
         warmup_stop_event.set()
@@ -684,11 +748,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         if STOP_FILE.exists():
             STOP_FILE.unlink()
 
-        # Segreti effimeri di sessione (mai esposti nella command line)
-        llama_api_key = os.getenv("LLAMA_API_KEY", "").strip() or secrets.token_urlsafe(24)
+        llama_api_key = os.getenv(spec.api_key_env_var or "LLAMA_API_KEY", "").strip() or secrets.token_urlsafe(24)
         if not os.getenv("SYSROUTER_ADMIN_TOKEN", "").strip():
             write_secret_file(ADMIN_TOKEN_FILE, secrets.token_urlsafe(32))
             admin_token_created = True
+        if use_script:
+            write_secret_file(BACKEND_API_KEY_FILE, llama_api_key)
+            api_key_file_created = True
 
         if args.focus and router_cfg.optimizer.enabled:
             focus_action = OptimizerAction(args.focus_mode) if args.focus_mode else None
@@ -699,18 +765,31 @@ def cmd_run(args: argparse.Namespace) -> int:
                 f"{res['affected_count']} app gestite, {res['boosted_count']} LLM potenziati"
             )
 
-        _run_preflight(
-            preset,
-            model_path,
-            direct=args.direct,
-            router_port=router_cfg.port,
-            llama_bin=llama_cmd[0],
-            skip_preflight=args.skip_preflight,
-            strict_preflight=getattr(args, "strict_preflight", False),
-            variant_cfg=preset["variants"][chosen_variant],
-        )
+        if not use_script:
+            assert model_path is not None
+            _run_preflight(
+                preset,
+                model_path,
+                direct=args.direct,
+                router_port=router_cfg.port,
+                llama_bin=backend_cmd[0],
+                skip_preflight=args.skip_preflight,
+                strict_preflight=getattr(args, "strict_preflight", False),
+                variant_cfg=preset["variants"][chosen_variant],
+            )
+        elif not args.skip_preflight:
+            pf = run_backend_preflight(
+                spec,
+                router_host=router_cfg.host,
+                router_port=router_cfg.port,
+                check_router_port=not args.direct,
+                strict=getattr(args, "strict_preflight", False),
+            )
+            for w in pf.warnings:
+                print(f"[AVVISO] {w}", file=sys.stderr)
+            if not pf.ok:
+                raise RuntimeError(f"Preflight backend '{spec.name}' fallito: " + " | ".join(pf.errors))
 
-        # Ispezione VRAM esterna + applicazione profilo GPU opt-in (mai overclock)
         pre_snap = gpu_ctrl.snapshot()
         vram_hogs = detect_vram_hogs(pre_snap, exclude_pids={os.getpid()})
         if vram_hogs:
@@ -723,14 +802,14 @@ def cmd_run(args: argparse.Namespace) -> int:
             gpu_profile_applied = True
             print(f"[GPU] Profilo '{gpu_profile}' applicato (power limit={gpu_res['target_power_limit_w']:.0f}W)")
 
-        llama_host = str(preset.get("llama_host", "127.0.0.1"))
-        llama_port = int(preset.get("llama_port", 8081))
-        llama_health_url = f"http://{llama_host}:{llama_port}/health"
-        llama_url = f"http://{llama_host}:{llama_port}"
-
-        llama_log_f = _open_rotated_log(LOGS_DIR / "llama-server.log")
+        backend_log_name = "llama-server.log" if not use_script else f"{spec.name}.log"
+        llama_log_f = _open_rotated_log(LOGS_DIR / backend_log_name)
         llama_env = build_cuda_env(os.environ)
         llama_env["LLAMA_API_KEY"] = llama_api_key
+        llama_env["BACKEND_HOST"] = spec.host
+        llama_env["BACKEND_PORT"] = str(spec.port)
+        if api_key_file_created:
+            llama_env["BACKEND_API_KEY_FILE"] = str(BACKEND_API_KEY_FILE)
         popen_kwargs: dict[str, Any] = {
             "stdout": llama_log_f,
             "stderr": subprocess.STDOUT,
@@ -740,21 +819,28 @@ def cmd_run(args: argparse.Namespace) -> int:
         if platform.system().lower() != "windows":
             popen_kwargs["start_new_session"] = True
 
-        print(f"[Engine] Avvio llama-server ({chosen_variant}) su {llama_url} ...")
-        llama_proc = job.start_contained(_exec_cmd(llama_cmd), **popen_kwargs)
+        startup_timeout = float(getattr(args, "startup_timeout", 0) or spec.startup_timeout_s)
+        print(f"[Engine] Avvio backend '{spec.name}' ({chosen_variant}) su {backend_url} ...")
+        llama_proc = job.start_contained(_exec_cmd(backend_cmd), **popen_kwargs)
 
-        if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
+        if not _wait_health_urls(health_urls, timeout_s=startup_timeout, proc=llama_proc):
             raise RuntimeError(
-                f"llama-server non è diventato pronto su {llama_health_url} "
-                f"(controlla {LOGS_DIR / 'llama-server.log'})"
+                f"Backend '{spec.name}' non è diventato pronto su {health_urls[0]} "
+                f"(controlla {LOGS_DIR / backend_log_name})"
             )
-        print(f"[Engine] llama-server PRONTO (PID {llama_proc.pid}).")
+        print(f"[Engine] Backend '{spec.name}' PRONTO (PID {llama_proc.pid}).")
 
         if not args.direct:
             router_log_f = _open_rotated_log(LOGS_DIR / "router.log")
             router_env = os.environ.copy()
             router_env["SYSROUTER_CONFIG"] = str(router_cfg_path)
-            router_env["LLAMA_SERVER_URL"] = f"{llama_url}/v1"
+            router_env["SYSROUTER_ENGINE"] = spec.name
+            if spec.profile_dir is not None:
+                router_env["SYSROUTER_BACKEND_PROFILE"] = str(spec.profile_dir / "profile.yaml")
+            router_env["BACKEND_BASE_URL"] = f"{backend_url}/v1"
+            router_env["BACKEND_MODEL_ID"] = spec.model_id
+            router_env["LLAMA_SERVER_URL"] = f"{backend_url}/v1"
+            router_env["LLAMA_MODEL_NAME"] = spec.model_id
             router_env["LLAMA_API_KEY"] = llama_api_key
             router_env["LLAMA_CTX_SIZE"] = str(ctx_size)
             router_env["SYSROUTER_ADMIN_TOKEN_FILE"] = str(ADMIN_TOKEN_FILE)
@@ -789,6 +875,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
         router_url = f"http://{router_cfg.host}:{router_cfg.port}" if not args.direct else None
         state = {
+            "engine": spec.name,
             "supervisor_pid": os.getpid(),
             "supervisor_create_time": _safe_create_time(os.getpid()),
             "llama_pid": llama_proc.pid,
@@ -799,19 +886,23 @@ def cmd_run(args: argparse.Namespace) -> int:
             "focus": bool(focus_active),
             "preset": str(args.preset),
             "variant": chosen_variant,
-            "llama_url": llama_url,
+            "llama_url": backend_url,
             "router_url": router_url,
+            "stop_command": list(spec.stop_command),
+            "stop_timeout_s": spec.stop_timeout_s,
+            "binary_env_var": spec.binary_env_var,
+            "fallback_runner_env_var": spec.fallback_runner_env_var,
             "ai_focus_state_file": router_cfg.optimizer.state_file,
             "gpu_state_file": str(GPU_STATE_FILE),
             "admin_token_file": str(ADMIN_TOKEN_FILE) if admin_token_created else None,
+            "backend_api_key_file": str(BACKEND_API_KEY_FILE) if api_key_file_created else None,
         }
         _write_json_atomic(PID_FILE, state)
 
-        endpoint = router_url or llama_url
-        print(f"[Engine] OPERATIVO -> {endpoint}/v1  (Ctrl+C o `engine.py down` per spegnere)")
+        endpoint = router_url or backend_url
+        print(f"[Engine] OPERATIVO [{spec.name}] -> {endpoint}/v1  (Ctrl+C o `engine.py down` per spegnere)")
 
-        # Micro-warmup asincrono da 1 token (0 MB su disco, skip automatico a batteria/RAM bassa)
-        warmup_enabled = not bool(getattr(args, "no_warmup", False))
+        warmup_enabled = (not bool(getattr(args, "no_warmup", False))) and (not use_script)
         do_warmup, warmup_reason = should_run_warmup(preset, enabled=warmup_enabled)
         if do_warmup:
             def _is_engine_busy() -> bool:
@@ -832,7 +923,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 return False
 
             start_background_warmup(
-                llama_url,
+                backend_url,
                 llama_api_key,
                 warmup_stop_event,
                 is_busy_fn=_is_engine_busy,
@@ -863,7 +954,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 break
             if llama_proc.poll() is not None:
                 print(
-                    f"[Engine] llama-server terminato inattesamente (exit={llama_proc.returncode}). Arresto pulito.",
+                    f"[Engine] Backend '{spec.name}' terminato inattesamente (exit={llama_proc.returncode}). Arresto pulito.",
                     file=sys.stderr,
                 )
                 return 1
@@ -879,47 +970,55 @@ def cmd_run(args: argparse.Namespace) -> int:
             sleep_jump = _detect_sleep_jump(last_wall, last_mono, now_wall, now_mono)
             last_wall, last_mono = now_wall, now_mono
             if sleep_jump is not None:
-                print(f"[Watchdog] Rilevato risveglio da sleep (+{sleep_jump}s): controllo /health...", file=sys.stderr)
+                print(f"[Watchdog] Rilevato risveglio da sleep (+{sleep_jump}s): controllo health...", file=sys.stderr)
                 last_health_check = 0.0
 
-            # Watchdog anti-hang su /health
             if now_mono - last_health_check >= watchdog_interval:
                 last_health_check = now_mono
                 ok_health = False
-                try:
-                    ok_health = httpx.get(llama_health_url, timeout=2.5).status_code == 200
-                except Exception:
-                    ok_health = False
+                for h_url in health_urls:
+                    try:
+                        if httpx.get(h_url, timeout=2.5).status_code == 200:
+                            ok_health = True
+                            break
+                    except Exception:
+                        continue
                 if ok_health:
                     health_fail_streak = 0
                 else:
                     health_fail_streak += 1
-                    print(f"[Watchdog] /health fallito ({health_fail_streak}/3)", file=sys.stderr)
+                    print(f"[Watchdog] health fallito ({health_fail_streak}/3)", file=sys.stderr)
                     if health_fail_streak >= 3:
                         if restarts_used >= max_restarts:
-                            print("[Watchdog] Raggiunto max-restarts per hang llama-server: arresto.", file=sys.stderr)
+                            print(f"[Watchdog] Raggiunto max-restarts per hang '{spec.name}': arresto.", file=sys.stderr)
                             return 1
                         restarts_used += 1
-                        print(f"[Watchdog] Riavvio llama-server ({restarts_used}/{max_restarts})...", file=sys.stderr)
+                        print(f"[Watchdog] Riavvio '{spec.name}' ({restarts_used}/{max_restarts})...", file=sys.stderr)
                         _stop_subprocess(llama_proc)
+                        if spec.stop_command:
+                            run_backend_stop_command(
+                                spec.stop_command,
+                                binary_env_var=spec.binary_env_var,
+                                fallback_runner_env_var=spec.fallback_runner_env_var,
+                                timeout_s=spec.stop_timeout_s,
+                            )
                         time.sleep(watchdog_backoff)
-                        llama_proc = job.start_contained(_exec_cmd(llama_cmd), **popen_kwargs)
-                        if not _wait_health(llama_health_url, timeout_s=args.startup_timeout, proc=llama_proc):
-                            print("[Watchdog] Riavvio llama-server fallito.", file=sys.stderr)
+                        llama_proc = job.start_contained(_exec_cmd(backend_cmd), **popen_kwargs)
+                        if not _wait_health_urls(health_urls, timeout_s=startup_timeout, proc=llama_proc):
+                            print(f"[Watchdog] Riavvio '{spec.name}' fallito.", file=sys.stderr)
                             return 1
                         health_fail_streak = 0
                         state["llama_pid"] = llama_proc.pid
                         state["llama_create_time"] = _safe_create_time(llama_proc.pid)
                         _write_json_atomic(PID_FILE, state)
 
-            # Guardia GPU / RAM / Batteria / Idle auto-shutdown
             if now_mono - last_guard_check >= guard_interval:
                 last_guard_check = now_mono
                 gpu_snap = gpu_ctrl.snapshot()
                 for warn in diagnose_gpu_health(gpu_snap):
                     print(f"[GPU GUARD] {warn}", file=sys.stderr)
 
-                free_ram_gib = psutil.virtual_memory().available / (1024 ** 3)
+                free_ram_gib = psutil.virtual_memory().available / (1024**3)
                 if free_ram_gib < 2.0:
                     print(f"[RAM GUARD] RAM libera critica ({free_ram_gib:.2f} GiB)!", file=sys.stderr)
 
@@ -937,7 +1036,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                     battery_warned = False
 
                 if idle_timeout_min > 0:
-                    idle_s, active_streams = _query_idle_seconds(router_url, llama_url, args.direct)
+                    idle_s, active_streams = _query_idle_seconds(router_url, backend_url, args.direct)
                     if idle_s is None:
                         if active_streams > 0:
                             direct_last_busy = time.monotonic()
@@ -955,6 +1054,13 @@ def cmd_run(args: argparse.Namespace) -> int:
         print("[Engine] Spegnimento ordinato...")
         watched_vram_pids = {llama_proc.pid} if llama_proc is not None else set()
         _stop_subprocess(router_proc)
+        if spec.stop_command:
+            run_backend_stop_command(
+                spec.stop_command,
+                binary_env_var=spec.binary_env_var,
+                fallback_runner_env_var=spec.fallback_runner_env_var,
+                timeout_s=spec.stop_timeout_s,
+            )
         _stop_subprocess(llama_proc)
         if gpu_profile_applied or GPU_STATE_FILE.exists():
             gpu_ctrl.restore_profile(GPU_STATE_FILE)
@@ -975,6 +1081,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         to_clean = [PID_FILE, LOCK_FILE, STOP_FILE]
         if admin_token_created:
             to_clean.append(ADMIN_TOKEN_FILE)
+        if api_key_file_created:
+            to_clean.append(BACKEND_API_KEY_FILE)
         for p in to_clean:
             try:
                 if p.exists():
@@ -989,6 +1097,7 @@ def cmd_up(args: argparse.Namespace) -> int:
     raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
     router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
     router_cfg = ConfigManager(router_cfg_path).current
+    spec = _resolve_engine_spec(getattr(args, "engine", None), router_cfg)
 
     existing = _read_pid_state()
     if existing and _proc_matches(existing.get("supervisor_pid"), existing.get("supervisor_create_time")):
@@ -1000,6 +1109,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         str(Path(__file__).resolve()),
         "--preset",
         str(args.preset),
+        "--engine",
+        spec.name,
     ]
     if args.variant:
         run_cmd.extend(["--variant", args.variant])
@@ -1019,6 +1130,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         "--max-restarts",
         str(getattr(args, "max_restarts", 2)),
     ])
+    if getattr(args, "use_backend_script", False):
+        run_cmd.append("--use-backend-script")
     if args.focus:
         run_cmd.append("--focus")
     if getattr(args, "focus_mode", None):
@@ -1058,19 +1171,22 @@ def cmd_up(args: argparse.Namespace) -> int:
     sup_proc = subprocess.Popen(run_cmd, **kwargs)
     sup_log.close()
 
-    llama_host = str(preset.get("llama_host", "127.0.0.1"))
-    llama_port = int(preset.get("llama_port", 8081))
-    target_health = (
-        f"http://{llama_host}:{llama_port}/health"
+    use_script = bool(getattr(args, "use_backend_script", False)) or spec.launch_mode == LaunchMode.SCRIPT
+    backend_host = spec.host if use_script else str(preset.get("llama_host", spec.host))
+    backend_port = spec.port if use_script else int(preset.get("llama_port", spec.port))
+    target_health_urls: tuple[str, ...] = (
+        (spec.health_url, *( [spec.fallback_health_url] if spec.fallback_health_url else [] ))
+        if args.direct and use_script
+        else (f"http://{backend_host}:{backend_port}/health",)
         if args.direct
-        else f"http://{router_cfg.host}:{router_cfg.port}/health"
+        else (f"http://{router_cfg.host}:{router_cfg.port}/health",)
     )
 
-    print(f"[Engine] Avvio in background (supervisore PID {sup_proc.pid})... attendo {target_health}")
-    ok = _wait_health(target_health, timeout_s=args.startup_timeout + 30.0, proc=sup_proc)
+    print(f"[Engine] Avvio '{spec.name}' in background (supervisore PID {sup_proc.pid})... attendo {target_health_urls[0]}")
+    ok = _wait_health_urls(target_health_urls, timeout_s=args.startup_timeout + 30.0, proc=sup_proc)
     if not ok:
         print(
-            f"ERRORE: avvio fallito. Controlla {LOGS_DIR / 'supervisor.log'} e {LOGS_DIR / 'llama-server.log'}.",
+            f"ERRORE: avvio '{spec.name}' fallito. Controlla {LOGS_DIR / 'supervisor.log'}.",
             file=sys.stderr,
         )
         return 1
@@ -1079,8 +1195,8 @@ def cmd_up(args: argparse.Namespace) -> int:
     while not PID_FILE.exists() and sup_proc.poll() is None and time.monotonic() < pid_deadline:
         time.sleep(0.05)
 
-    endpoint = f"http://{llama_host}:{llama_port}/v1" if args.direct else f"http://{router_cfg.host}:{router_cfg.port}/v1"
-    print(f"[Engine] PRONTO -> {endpoint}")
+    endpoint = f"http://{backend_host}:{backend_port}/v1" if args.direct else f"http://{router_cfg.host}:{router_cfg.port}/v1"
+    print(f"[Engine] PRONTO [{spec.name}] -> {endpoint}")
     return 0
 
 
@@ -1090,6 +1206,11 @@ def cmd_down(_args: argparse.Namespace) -> int:
     gpu_state_file = GPU_STATE_FILE
     watched_pids: set[int] = set()
     admin_tok_path: Path | None = None
+    backend_api_key_path: Path | None = None
+    stop_cmd: list[str] = []
+    stop_timeout_s = 15.0
+    binary_env_var: str | None = None
+    fallback_runner_env_var: str | None = None
 
     if state:
         state_file = str(state.get("ai_focus_state_file") or state_file)
@@ -1097,6 +1218,16 @@ def cmd_down(_args: argparse.Namespace) -> int:
             gpu_state_file = Path(str(state["gpu_state_file"]))
         if state.get("admin_token_file"):
             admin_tok_path = Path(str(state["admin_token_file"]))
+        if state.get("backend_api_key_file"):
+            backend_api_key_path = Path(str(state["backend_api_key_file"]))
+        if state.get("stop_command"):
+            stop_cmd = [str(x) for x in state["stop_command"]]
+        if state.get("stop_timeout_s"):
+            stop_timeout_s = float(state["stop_timeout_s"])
+        if state.get("binary_env_var"):
+            binary_env_var = str(state["binary_env_var"])
+        if state.get("fallback_runner_env_var"):
+            fallback_runner_env_var = str(state["fallback_runner_env_var"])
         if state.get("llama_pid"):
             watched_pids.add(int(state["llama_pid"]))
 
@@ -1113,7 +1244,14 @@ def cmd_down(_args: argparse.Namespace) -> int:
             except Exception:
                 pass
 
-        # Fallback: pulizia ricorsiva di eventuali figli sopravvissuti (con create_time guard)
+        if stop_cmd:
+            run_backend_stop_command(
+                stop_cmd,
+                binary_env_var=binary_env_var,
+                fallback_runner_env_var=fallback_runner_env_var,
+                timeout_s=stop_timeout_s,
+            )
+
         for key_pid, key_ct in (("router_pid", "router_create_time"), ("llama_pid", "llama_create_time")):
             child = _proc_matches(state.get(key_pid), state.get(key_ct))
             if child is not None:
@@ -1144,12 +1282,15 @@ def cmd_down(_args: argparse.Namespace) -> int:
                 pass
         if not lock_owner_alive and ADMIN_TOKEN_FILE.exists():
             admin_tok_path = ADMIN_TOKEN_FILE
+        if not lock_owner_alive and BACKEND_API_KEY_FILE.exists():
+            backend_api_key_path = BACKEND_API_KEY_FILE
 
-    if admin_tok_path and admin_tok_path.exists():
-        try:
-            admin_tok_path.unlink()
-        except Exception:
-            pass
+    for secret_p in (admin_tok_path, backend_api_key_path):
+        if secret_p and secret_p.exists():
+            try:
+                secret_p.unlink()
+            except Exception:
+                pass
 
     gpu_ctrl = GpuController()
     if gpu_state_file.exists():
@@ -1159,7 +1300,6 @@ def cmd_down(_args: argparse.Namespace) -> int:
         if not released:
             print(f"[GPU] Avviso: {rem_mb} MB VRAM risultano ancora allocati dai PID precedenti.", file=sys.stderr)
 
-    # Ripristina sempre eventuali processi salvati su disco da AI Focus Mode (cross-processo / post-crash)
     opt = ResourceOptimizer(state_path=state_file)
     if Path(state_file).exists():
         rest = opt.restore()
@@ -1171,25 +1311,30 @@ def cmd_down(_args: argparse.Namespace) -> int:
 
 def cmd_status(args: argparse.Namespace) -> int:
     preset = load_preset(args.preset)
-    llama_cmd, model_path, chosen = build_llama_command(
-        preset,
-        args.variant,
-        llama_bin=args.llama_bin,
-        models_dir_override=args.models_dir,
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
+    router_cfg = ConfigManager(router_cfg_path).current
+    spec = _resolve_engine_spec(getattr(args, "engine", None), router_cfg)
+    backend_cmd, _backend_url, _h_urls, _ctx, chosen, model_path = _prepare_backend_launch(
+        args, preset, spec
     )
     if args.print_cmd:
-        print(shlex.join(llama_cmd))
+        print(shlex.join(backend_cmd))
         return 0
 
     state = _read_pid_state()
     running = bool(state and _proc_matches(state.get("supervisor_pid"), state.get("supervisor_create_time")))
     print("=== Sistema One Engine Status ===")
     print(f"Stato      : {'ATTIVO' if running else 'SPENTO'}")
-    print(f"Preset     : {args.preset.name} (variante: {chosen})")
-    print(f"Modello    : {model_path} ({'presente' if model_path.exists() else 'MANCANTE'})")
+    print(f"Engine     : {(state.get('engine') if running and state else spec.name)} ({spec.label})")
+    if model_path is not None:
+        print(f"Preset     : {args.preset.name} (variante: {chosen})")
+        print(f"Modello    : {model_path} ({'presente' if model_path.exists() else 'MANCANTE'})")
+    else:
+        print(f"Modello ID : {spec.model_id} (env={spec.model_env_var or 'n/a'})")
     if running and state:
         print(f"Supervisore: PID {state['supervisor_pid']} | direct={state['direct']} | focus={state['focus']}")
-        print(f"llama-srv  : PID {state['llama_pid']} -> {state['llama_url']}")
+        print(f"Backend    : PID {state['llama_pid']} -> {state['llama_url']}")
         if state.get("router_url"):
             print(f"Router     : PID {state['router_pid']} -> {state['router_url']}")
 
@@ -1559,6 +1704,33 @@ def _cmd_tune_impl(args: argparse.Namespace, tune_job: WindowsJobController) -> 
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    preset = load_preset(args.preset)
+    raw_rc = Path(str(preset.get("router_config", "profiles/config.omen_qwen4.yaml")))
+    router_cfg_path = raw_rc if raw_rc.is_absolute() else (_REPO_ROOT / raw_rc)
+    router_cfg = ConfigManager(router_cfg_path).current
+    spec = _resolve_engine_spec(getattr(args, "engine", None), router_cfg)
+
+    if spec.launch_mode == LaunchMode.SCRIPT:
+        pf = run_backend_preflight(
+            spec,
+            router_host=router_cfg.host,
+            router_port=router_cfg.port,
+            strict=args.strict,
+        )
+        print(f"=== Sistema One Doctor [{spec.name} — {spec.label}] ===")
+        print(f"Binario    : {pf.binary_resolved or 'MANCANTE (' + spec.binary_name + ')'}")
+        print(f"Modello/Cfg: {pf.model_or_config_resolved or 'da env (' + (spec.model_env_var or 'n/a') + ')'}")
+        print(f"RAM libera : {pf.ram_free_gib:.2f} GiB (soglia >= {spec.min_free_ram_gb:.1f} GiB)")
+        if pf.vram_free_gib is not None:
+            print(f"VRAM libera: {pf.vram_free_gib:.2f} GiB (soglia >= {spec.min_free_vram_gb:.1f} GiB)")
+        for w in pf.warnings:
+            print(f"  [WARN] {w}")
+        for err in pf.errors:
+            print(f"  [FAIL] {err}")
+        if pf.ok and not pf.warnings:
+            print("  [PASS] Tutti i controlli pre-volo superati.")
+        return 0 if pf.ok else 1
+
     report = run_doctor(
         args.preset,
         args.variant,
@@ -1570,6 +1742,50 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     )
     print_doctor_report(report)
     return int(report["exit_code"])
+
+
+def cmd_engines(_args: argparse.Namespace) -> int:
+    backends = discover_backends()
+    print("=== Backend disponibili in backends/ ===")
+    if not backends:
+        print("Nessun backend trovato in backends/.")
+        return 1
+    for name, spec in backends.items():
+        bin_path = resolve_backend_binary(spec)
+        bin_status = f"OK ({bin_path})" if bin_path else f"non trovato ({spec.binary_name})"
+        print(
+            f"  - {name:12s} | {spec.label:38s} | mode={spec.reasoning.mode.value:24s} | "
+            f"RAM>={spec.min_free_ram_gb:.0f}G VRAM>={spec.min_free_vram_gb:.1f}G | bin={bin_status}"
+        )
+    return 0
+
+
+def cmd_new_backend(args: argparse.Namespace) -> int:
+    created_dir = scaffold_backend(
+        args.name,
+        binary_name=args.binary,
+        model_id=args.model_id,
+    )
+    print(f"[OK] Creato nuovo backend in: {created_dir}")
+    print("File generati: profile.yaml, start.sh, start.ps1")
+    print(f"Prossimi passi: modifica {created_dir / 'profile.yaml'} e avvia con --engine {args.name}")
+    return 0
+
+
+def cmd_contract(args: argparse.Namespace) -> int:
+    results = run_contract_suite(
+        args.url,
+        args.model,
+        api_key=os.getenv("LLAMA_API_KEY") or None,
+    )
+    failed = 0
+    print(f"=== Sistema One — Backend Contract Check ({args.url}) ===")
+    for item in results:
+        tag = "PASS" if item.passed else "FAIL"
+        if not item.passed:
+            failed += 1
+        print(f"  [{tag}] {item.name:18s} | {item.detail}")
+    return 0 if failed == 0 else 1
 
 
 def cmd_soak(args: argparse.Namespace) -> int:
@@ -1643,13 +1859,15 @@ def cmd_thinking(args: argparse.Namespace) -> int:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher llama.cpp + Router")
+    parser = argparse.ArgumentParser(description="Sistema One Engine — Launcher Multi-Motore + Router")
+    parser.add_argument("--engine", type=str, default=None, help="Motore backend da backends/ (es. basalt, strata, llamacpp)")
     parser.add_argument("--preset", type=Path, default=DEFAULT_PRESET)
     parser.add_argument("--variant", type=str, default=None)
     parser.add_argument("--llama-bin", type=str, default=None)
     parser.add_argument("--models-dir", type=Path, default=None)
 
     common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--engine", type=str, default=argparse.SUPPRESS)
     common.add_argument("--preset", type=Path, default=argparse.SUPPRESS)
     common.add_argument("--variant", type=str, default=argparse.SUPPRESS)
     common.add_argument("--llama-bin", type=str, default=argparse.SUPPRESS)
@@ -1675,7 +1893,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--idle-timeout", type=float, default=0.0, help="Minuti di inattività prima dell'auto-shutdown (0=off)")
         p.add_argument("--stop-on-battery", action="store_true", help="Spegne automaticamente se il portatile passa a batteria")
         p.add_argument("--max-restarts", type=int, default=2, help="Max riavvii watchdog anti-hang")
-        p.add_argument("--direct", action="store_true", help="Solo llama-server senza proxy FastAPI")
+        p.add_argument("--direct", action="store_true", help="Solo backend senza proxy FastAPI")
+        p.add_argument("--use-backend-script", action="store_true", help="Usa sempre backends/<engine>/start.sh|start.ps1")
         p.add_argument("--startup-timeout", type=float, default=180.0)
         p.add_argument("--skip-preflight", action="store_true")
         p.add_argument(
@@ -1695,10 +1914,20 @@ def build_parser() -> argparse.ArgumentParser:
             help="Avanzato (opt-in): cartella per --slot-save-path su SSD (spento di default per risparmiare disco)",
         )
 
-    sub.add_parser("down", parents=[common], help="Spegne ordinatamente motore, llama-server e ripristina AI Focus + GPU")
+    sub.add_parser("down", parents=[common], help="Spegne ordinatamente motore, router e ripristina AI Focus + GPU")
+    sub.add_parser("engines", parents=[common], help="Elenca dinamicamente tutti i backend disponibili in backends/")
+
+    p_nb = sub.add_parser("new-backend", parents=[common], help="Genera una nuova cartella backend da backends/_template/")
+    p_nb.add_argument("name", type=str, help="Slug del nuovo motore (es. vllm, koboldcpp, exllamav3)")
+    p_nb.add_argument("--binary", type=str, default=None, help="Nome binario eseguibile (default: uguale a name)")
+    p_nb.add_argument("--model-id", type=str, default="qwen4-35b-a3b", help="Model ID esposto via OpenAI API")
+
+    p_ct = sub.add_parser("contract", parents=[common], help="Valida i 4 tier, SSE e tool_calls contro il router attivo")
+    p_ct.add_argument("--url", type=str, default="http://127.0.0.1:4000")
+    p_ct.add_argument("--model", type=str, default="sysrouter/auto")
 
     p_st = sub.add_parser("status", parents=[common], help="Stato processi, GPU, VRAM/RAM o comando manuale")
-    p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale llama-server")
+    p_st.add_argument("--print-cmd", action="store_true", help="Stampa il comando manuale del backend selezionato")
 
     p_th = sub.add_parser(
         "thinking",
@@ -1720,7 +1949,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_t.add_argument("--min-ram-gib", type=float, default=3.2)
     p_t.add_argument("--min-vram-gib", type=float, default=1.0)
 
-    p_doc = sub.add_parser("doctor", parents=[common], help="Controllo pre-avvio (build, GGUF, porte, .runtime, RAM, GPU, batteria)")
+    p_doc = sub.add_parser("doctor", parents=[common], help="Controllo pre-avvio (build/binario, modello, porte, .runtime, RAM, GPU)")
     p_doc.add_argument("--verify-sha256", action="store_true", help="Verifica anche SHA256 del file GGUF")
     p_doc.add_argument("--strict", action="store_true", help="Fallisce (exit 1) anche in presenza di WARN")
 
@@ -1747,6 +1976,12 @@ def main() -> None:
             sys.exit(cmd_up(args))
         elif args.cmd == "down":
             sys.exit(cmd_down(args))
+        elif args.cmd == "engines":
+            sys.exit(cmd_engines(args))
+        elif args.cmd == "new-backend":
+            sys.exit(cmd_new_backend(args))
+        elif args.cmd == "contract":
+            sys.exit(cmd_contract(args))
         elif args.cmd == "status":
             sys.exit(cmd_status(args))
         elif args.cmd == "thinking":

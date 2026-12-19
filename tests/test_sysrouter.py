@@ -11,7 +11,6 @@ from app.backends.proxy import InferenceProxy
 from app.config import (
     BackendKind,
     ConfigManager,
-    OutputBudgetConfig,
     PruningConfig,
     RouterConfig,
     SessionConfig,

@@ -30,40 +30,56 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -e ".[dev]"
+          pip install -e ".[dev]" ruff
 
-      - name: Run pytest (unit, YAML contracts & E2E lifecycle/faults)
+      - name: Dead-code & lint gate (ruff)
+        run: |
+          ruff check --select F401,F841,ERA001,ARG app/ scripts/
+          ruff check --select F401,F841,ERA001 tests/
+
+      - name: Run pytest (unit, YAML/backend contracts & E2E lifecycle/faults)
         run: pytest -v
 
-      - name: Verify Linux wrapper (omen.sh)
+      - name: Verify Linux scripts & backend launchers
         if: runner.os == 'Linux'
         run: |
-          bash -n scripts/omen.sh
+          bash -n scripts/omen.sh scripts/start.sh backends/*/start.sh backends/_template/start.sh
+          ./scripts/start.sh --list-engines
+          ./scripts/omen.sh engines
           ./scripts/omen.sh setup --list
           ./scripts/omen.sh menu --help
           ./scripts/omen.sh ui --help
           ./scripts/omen.sh doctor --help
+          ./scripts/omen.sh contract --help
           ./scripts/omen.sh soak --help
           ./scripts/omen.sh audit --help
 
-      - name: Verify Windows wrapper (omen.ps1)
+      - name: Verify Windows wrapper & backend PowerShell launchers
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $tokens = $null
-          $errors = $null
-          [void][System.Management.Automation.Language.Parser]::ParseFile(
-            (Resolve-Path "scripts/omen.ps1").Path,
-            [ref]$tokens,
-            [ref]$errors
-          )
-          if ($errors.Count -gt 0) {
-            $errors | ForEach-Object { Write-Error $_.Message }
-            exit 1
+          $psFiles = @(
+            "scripts/omen.ps1"
+          ) + (Get-ChildItem -Path "backends" -Filter "start.ps1" -Recurse | ForEach-Object { $_.FullName })
+          foreach ($f in $psFiles) {
+            $tokens = $null
+            $errors = $null
+            [void][System.Management.Automation.Language.Parser]::ParseFile(
+              (Resolve-Path $f).Path,
+              [ref]$tokens,
+              [ref]$errors
+            )
+            if ($errors.Count -gt 0) {
+              Write-Error "Syntax error in $f"
+              $errors | ForEach-Object { Write-Error $_.Message }
+              exit 1
+            }
           }
+          .\scripts\omen.ps1 engines
           .\scripts\omen.ps1 setup --list
           .\scripts\omen.ps1 menu --help
           .\scripts\omen.ps1 ui --help
           .\scripts\omen.ps1 doctor --help
+          .\scripts\omen.ps1 contract --help
           .\scripts\omen.ps1 soak --help
           .\scripts\omen.ps1 audit --help

@@ -54,6 +54,11 @@ _MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("system1_scores_json", "TEXT"),
     ("baseline_effort", "TEXT"),
     ("shadow_effort", "TEXT"),
+    ("engine", "TEXT"),
+    ("model", "TEXT"),
+    ("finish_reason", "TEXT"),
+    ("empty_content_on_length", "INTEGER NOT NULL DEFAULT 0"),
+    ("truncated_tool_call", "INTEGER NOT NULL DEFAULT 0"),
 )
 
 
@@ -139,6 +144,7 @@ class TelemetryDB:
             if col_name not in cols:
                 self._conn.execute(f"ALTER TABLE routing_events ADD COLUMN {col_name} {col_def};")
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON routing_events(ts DESC);")
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_events_engine_model ON routing_events(engine, model);")
         self._conn.commit()
 
     def _insert_sync(
@@ -149,6 +155,8 @@ class TelemetryDB:
         prompt_tokens_est: int,
         had_input_error: bool,
         probe_snippet: str | None = None,
+        engine: str | None = None,
+        model: str | None = None,
     ) -> None:
         safe_probe = redact_secrets(probe_snippet)[:1400] if probe_snippet else None
         scores_json = (
@@ -160,7 +168,7 @@ class TelemetryDB:
             self._conn.execute(
                 """
                 INSERT INTO routing_events (
-                    request_id, ts, session_key, decided_tier, executed_tier, mode, source,
+                    request_id, ts, session_key, engine, model, decided_tier, executed_tier, mode, source,
                     shadow_active, p_architect, complexity, tool_profile, pruning_level,
                     thinking_enabled, thinking_budget_tokens, abstained,
                     is_manual_override, gold_label, system1_backend, system1_latency_ms,
@@ -168,12 +176,14 @@ class TelemetryDB:
                     router_latency_ms, consult_latency_ms,
                     prompt_tokens_est, pruned_tokens, saved_tool_tokens, vram_switched,
                     had_input_error, reason, probe_snippet
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     request_id,
                     time.time(),
                     session_key,
+                    engine,
+                    model,
                     decision.decided_tier.value,
                     decision.executed_tier.value,
                     decision.mode.value,
@@ -214,6 +224,9 @@ class TelemetryDB:
         prompt_tokens_est: int,
         had_input_error: bool,
         probe_snippet: str | None = None,
+        *,
+        engine: str | None = None,
+        model: str | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._insert_sync,
@@ -223,6 +236,8 @@ class TelemetryDB:
             prompt_tokens_est,
             had_input_error,
             probe_snippet,
+            engine,
+            model,
         )
 
     def _finish_sync(
@@ -240,6 +255,11 @@ class TelemetryDB:
         output_tokens: int | None = None,
         had_tool_calls: bool = False,
         likely_overrouted: bool = False,
+        finish_reason: str | None = None,
+        empty_content_on_length: bool = False,
+        truncated_tool_call: bool = False,
+        engine: str | None = None,
+        model: str | None = None,
     ) -> None:
         with self._lock:
             self._conn.execute(
@@ -249,7 +269,9 @@ class TelemetryDB:
                     fallback_used = ?, executed_tier = ?,
                     prompt_tokens_real = ?, cache_tokens = ?, decode_tps = ?,
                     thinking_tokens = ?, output_tokens = ?,
-                    had_tool_calls = ?, likely_overrouted = ?
+                    had_tool_calls = ?, likely_overrouted = ?,
+                    finish_reason = ?, empty_content_on_length = ?, truncated_tool_call = ?,
+                    engine = COALESCE(?, engine), model = COALESCE(?, model)
                 WHERE request_id = ?
                 """,
                 (
@@ -265,6 +287,11 @@ class TelemetryDB:
                     output_tokens,
                     int(had_tool_calls),
                     int(likely_overrouted),
+                    finish_reason,
+                    int(empty_content_on_length),
+                    int(truncated_tool_call),
+                    engine,
+                    model,
                     request_id,
                 ),
             )
@@ -285,6 +312,11 @@ class TelemetryDB:
         output_tokens: int | None = None,
         had_tool_calls: bool = False,
         likely_overrouted: bool = False,
+        finish_reason: str | None = None,
+        empty_content_on_length: bool = False,
+        truncated_tool_call: bool = False,
+        engine: str | None = None,
+        model: str | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._finish_sync,
@@ -301,6 +333,11 @@ class TelemetryDB:
             output_tokens,
             had_tool_calls,
             likely_overrouted,
+            finish_reason,
+            empty_content_on_length,
+            truncated_tool_call,
+            engine,
+            model,
         )
 
     def _label_prev_sync(self, prev_request_id: str, had_error: bool, repeated_error: bool) -> None:
@@ -356,6 +393,37 @@ class TelemetryDB:
             "likely_overrouted_turns": int(shadow_row["overrouted_turns"] or 0) if shadow_row else 0,
             "gold_override_turns": int(shadow_row["gold_override_turns"] or 0) if shadow_row else 0,
         }
+
+    def _query_engine_summary(self) -> list[dict[str, Any]]:
+        rows = self._conn.execute(
+            """
+            SELECT COALESCE(engine, 'unknown') AS engine,
+                   COALESCE(model, 'unknown') AS model,
+                   COUNT(*) AS n,
+                   ROUND(AVG(ttft_ms), 1) AS avg_ttft_ms,
+                   ROUND(AVG(decode_tps), 2) AS avg_decode_tps,
+                   ROUND(AVG(decode_tps), 2) AS tok_per_s,
+                   ROUND(
+                       AVG(
+                           CASE
+                               WHEN cache_tokens IS NOT NULL AND prompt_tokens_real IS NOT NULL
+                                    AND (prompt_tokens_real + cache_tokens) > 0
+                               THEN CAST(cache_tokens AS REAL) / (prompt_tokens_real + cache_tokens)
+                               ELSE NULL
+                           END
+                       ),
+                       4
+                   ) AS avg_cache_hit_ratio,
+                   SUM(had_tool_calls) AS tool_call_turns,
+                   SUM(empty_content_on_length) AS empty_on_length_turns,
+                   SUM(truncated_tool_call) AS truncated_tool_turns,
+                   ROUND(AVG(next_turn_repeated_error), 3) AS repeat_error_rate
+            FROM routing_events
+            GROUP BY engine, model
+            ORDER BY n DESC
+            """
+        ).fetchall()
+        return [dict(r) for r in rows]
 
     def _calibration_sync(self, retrain_min_samples: int) -> dict[str, Any]:
         with self._lock:
@@ -432,9 +500,10 @@ class TelemetryDB:
 
             recent = self._conn.execute(
                 """
-                SELECT request_id, decided_tier, executed_tier, mode, source, complexity,
+                SELECT request_id, engine, model, decided_tier, executed_tier, mode, source, complexity,
                        thinking_budget_tokens, thinking_tokens, output_tokens, had_tool_calls,
-                       likely_overrouted, is_manual_override, gold_label,
+                       likely_overrouted, finish_reason, empty_content_on_length, truncated_tool_call,
+                       is_manual_override, gold_label,
                        system1_backend, system1_latency_ms, baseline_effort, shadow_effort,
                        tool_profile, saved_tool_tokens, pruned_tokens, thinking_enabled,
                        p_architect, router_latency_ms, ttft_ms, prompt_tokens_real,
@@ -446,6 +515,7 @@ class TelemetryDB:
             ).fetchall()
 
             s1_summary = self._query_system1_summary()
+            engine_summary = self._query_engine_summary()
 
         labeled_n = int(savings_row["labeled_events"] or 0)
         return {
@@ -465,6 +535,7 @@ class TelemetryDB:
                 "avg_cache_hit_ratio": llama_row["avg_cache_hit_ratio"] if llama_row else None,
                 "avg_decode_tps": llama_row["avg_decode_tps"] if llama_row else None,
             },
+            "summary_by_engine": engine_summary,
             "system1_telemetry": s1_summary,
             "summary_by_tier": [dict(r) for r in rows],
             "p_architect_buckets": [dict(r) for r in buckets],
@@ -478,9 +549,10 @@ class TelemetryDB:
         with self._lock:
             rows = self._conn.execute(
                 """
-                SELECT request_id, ts, decided_tier, executed_tier, source, complexity,
+                SELECT request_id, ts, engine, model, decided_tier, executed_tier, source, complexity,
                        thinking_budget_tokens, thinking_tokens, output_tokens,
-                       had_tool_calls, likely_overrouted, is_manual_override, gold_label,
+                       had_tool_calls, likely_overrouted, finish_reason,
+                       is_manual_override, gold_label,
                        system1_backend, system1_latency_ms, system1_scores_json,
                        baseline_effort, shadow_effort,
                        tool_profile, pruning_level, thinking_enabled, p_architect,

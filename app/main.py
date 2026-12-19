@@ -9,10 +9,11 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 import httpx
-from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query
+from fastapi import APIRouter, Depends, FastAPI, Header, HTTPException, Query, Request
 from pydantic import BaseModel
 
 from app.backends.proxy import InferenceProxy, UpstreamStatusError
+from app.backends.registry import discover_backends, resolve_backends_dir
 from app.config import (
     ConfigManager,
     OptimizerAction,
@@ -69,6 +70,19 @@ def _resolve_context_limit(cfg: RouterConfig) -> int:
     return 32768
 
 
+def _active_engine_label(cfg: RouterConfig) -> str:
+    spec = cfg_manager.active_backend
+    if spec is not None:
+        return str(spec.name)
+    worker = cfg.tiers.get(TierName.WORKER_FAST)
+    return worker.backend.value if worker is not None else "unknown"
+
+
+def _active_model_label(cfg: RouterConfig) -> str:
+    worker = cfg.tiers.get(TierName.WORKER_FAST)
+    return worker.effective_model if worker is not None else cfg.virtual_model_name
+
+
 cfg_manager = ConfigManager()
 sessions = SessionStore(cfg_manager.current.session)
 pruner = MonotonicContextPruner()
@@ -78,6 +92,8 @@ live_ring = LiveTelemetryRing(
     maxlen=32,
     context_limit=_resolve_context_limit(cfg_manager.current),
     thinking_override=cfg_manager.current.output_budget.thinking_override.value,
+    active_engine=_active_engine_label(cfg_manager.current),
+    active_model=_active_model_label(cfg_manager.current),
 )
 optimizer = ResourceOptimizer(state_path=cfg_manager.current.optimizer.state_file)
 
@@ -135,6 +151,7 @@ async def lifespan(_: FastAPI):
         store=job_store,
         get_thinking_override=live_ring.get_thinking_override,
     )
+    live_ring.set_backend_info(_active_engine_label(cfg), _active_model_label(cfg))
     if cfg.optimizer.enabled:
         if cfg.optimizer.auto_optimize_on_start:
             opt_res = await asyncio.to_thread(optimizer.optimize, cfg.optimizer, dry_run=False)
@@ -160,16 +177,16 @@ async def lifespan(_: FastAPI):
         await system1.warmup(cfg.system1)
 
     logger.info(
-        "Sistema One attivo su http://%s:%d/v1 | config=%s | s1=%s | shadow_mode=%s | tool_trim=%s",
+        "Sistema One attivo su http://%s:%d/v1 | engine=%s | model=%s | config=%s | s1=%s | shadow_mode=%s",
         cfg.host,
         cfg.port,
+        _active_engine_label(cfg),
+        _active_model_label(cfg),
         cfg_manager.path,
         cfg.system1.engine.value,
         cfg.shadow_mode,
-        cfg.tool_trimming.enabled,
     )
     yield
-    # Ripristina sempre eventuali processi sospesi/throttled allo spegnimento
     await asyncio.to_thread(optimizer.restore)
     if keep_awake is not None:
         keep_awake.close()
@@ -185,11 +202,15 @@ _last_activity_ts: float = time.monotonic()
 @app.get("/health")
 async def health() -> dict[str, Any]:
     cfg = cfg_manager.current
-    res_status = await residency.health_check(cfg)
+    res_status = await residency.health_check(cfg, active_backend=cfg_manager.active_backend)
     s1_status = system1.get_status(enabled=cfg.system1.enabled)
+    available_engines = sorted(discover_backends(resolve_backends_dir(cfg.backends_dir)).keys())
     return {
         "status": "ok",
         "config_path": str(cfg_manager.path),
+        "active_engine": _active_engine_label(cfg),
+        "active_model": _active_model_label(cfg),
+        "available_engines": available_engines,
         "idle_seconds": round(max(0.0, time.monotonic() - _last_activity_ts), 1),
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
@@ -233,8 +254,6 @@ async def _resolve_ambiguous_decision(
         s1_dec.baseline_effort = baseline_dec.complexity.value
         return s1_dec
 
-    # Vero Shadow Mode in UNIFIED: esegue la baseline Fase 1 senza alterare il budget,
-    # registrando predizione, latenza, backend e punteggi/logit grezzi di Laya.
     baseline_dec.shadow_active = True
     baseline_dec.shadow_effort = s1_dec.complexity.value
     baseline_dec.system1_backend = s1_dec.system1_backend
@@ -288,7 +307,6 @@ async def _route_regular_turn(
         decision = await _resolve_ambiguous_decision(req, cfg, obs, probe_ctx)
         decision = apply_thinking_override(decision, thinking_override, cfg.thinking_budget)
     elif cfg.routing_mode == RoutingMode.UNIFIED and decision.is_manual_override and decision.gold_label:
-        # Registra cosa avrebbe deciso la baseline Fase 1 sul testo senza tag per confronto diretto con la Gold Label
         decision.baseline_effort = evaluate_unified_rules(req, obs, probe_ctx, cfg).complexity.value
 
     decision.tool_profile = tool_trimmer.resolve_effective_profile(
@@ -308,6 +326,7 @@ async def _route_regular_turn(
 @app.post("/v1/chat/completions")
 async def chat_completions(
     req: ChatCompletionRequest,
+    request: Request,
     x_session_id: str | None = Header(default=None),
 ):
     global _last_activity_ts
@@ -338,8 +357,9 @@ async def chat_completions(
         )
 
     logger.info(
-        "REQ=%s | dec=%-13s exec=%-13s mode=%-19s cmp=%-12s budget=%-5s s1=%-14s src=%-22s | %.1fms | %s",
+        "REQ=%s | eng=%-10s dec=%-13s exec=%-13s mode=%-19s cmp=%-12s budget=%-5s s1=%-14s src=%-22s | %.1fms | %s",
         request_id[:8],
+        _active_engine_label(cfg),
         decision.decided_tier.value,
         decision.executed_tier.value,
         decision.mode.value,
@@ -363,6 +383,8 @@ async def chat_completions(
             had_input_error=obs_had_error,
             probe_snippet=probe_snippet,
             on_consult_outcome=consult_cb,
+            backend_spec=cfg_manager.active_backend,
+            is_disconnected=request.is_disconnected,
         )
     except UpstreamStatusError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.body) from exc
@@ -380,6 +402,8 @@ async def get_calibration() -> dict[str, Any]:
         retrain_min_samples=cfg.system1.retrain_min_labeled_samples
     )
     return {
+        "active_engine": _active_engine_label(cfg),
+        "active_model": _active_model_label(cfg),
         "resident_tier": residency.resident_tier.value if residency.resident_tier else None,
         "shadow_mode": cfg.shadow_mode,
         "system1_engine": cfg.system1.engine.value,
@@ -415,6 +439,7 @@ async def reload_config() -> dict[str, Any]:
         job_store = new_store
         old_store.close()
         logger.info("Orchestrator job_store ricaricato su %s", new_cfg.orchestrator.jobs_db_path)
+    live_ring.set_backend_info(_active_engine_label(new_cfg), _active_model_label(new_cfg))
 
     if (
         old_cfg.system1.enabled
@@ -437,6 +462,8 @@ async def reload_config() -> dict[str, Any]:
     return {
         "status": "reloaded",
         "config_path": str(cfg_manager.path),
+        "active_engine": _active_engine_label(new_cfg),
+        "active_model": _active_model_label(new_cfg),
         "routing_mode": new_cfg.routing_mode.value,
         "shadow_mode": new_cfg.shadow_mode,
         "system1_engine": new_cfg.system1.engine.value,
@@ -492,7 +519,7 @@ async def get_thinking_mode() -> dict[str, Any]:
 
 @admin_router.post("/thinking")
 async def set_thinking_mode(body: ThinkingModeRequest) -> dict[str, Any]:
-    """Cambia a caldo la modalità di thinking (auto | on | off) senza riavviare llama-server."""
+    """Cambia a caldo la modalità di thinking (auto | on | off) senza riavviare il backend."""
     live_ring.set_thinking_override(body.mode.value)
     logger.info("Thinking mode impostato a '%s' via admin API", body.mode.value)
     return {

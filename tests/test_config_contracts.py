@@ -89,3 +89,37 @@ def test_all_router_configs_valid_loopback_and_safe_defaults() -> None:
     assert omen_cfg.output_budget.apply_max_tokens_cap is False
     assert omen_cfg.tiers[TierName.WORKER_FAST].thinking_param_mode == ThinkingParamMode.NONE
     assert omen_cfg.tps_alert_threshold >= 20.0
+
+
+def test_all_backend_profiles_valid_loopback_and_complete() -> None:
+    from app.backends.registry import discover_backends
+
+    backends_dir = _REPO_ROOT / "backends"
+    discovered = discover_backends(backends_dir)
+    assert {"basalt", "strata", "llamacpp"} <= set(discovered.keys())
+    assert "_template" not in discovered
+
+    for name, spec in discovered.items():
+        folder = backends_dir / name
+        assert spec.name == name
+        assert spec.host in _LOOPBACK_HOSTS
+        assert spec.port != 4000, f"Backend {name} non deve collidere con porta router 4000"
+        assert (folder / "start.sh").is_file(), f"Manca backends/{name}/start.sh"
+        assert (folder / "start.ps1").is_file(), f"Manca backends/{name}/start.ps1"
+        assert spec.connect_timeout_s <= 15.0
+        assert spec.read_timeout_s >= 120.0
+        if spec.min_free_vram_gb > 0:
+            assert spec.min_free_vram_gb <= 9.0, f"Soglia VRAM Windows 11 troppo stretta su {name}"
+
+    # Verifica anche che _template abbia tutti i file e un profile.yaml valido dopo sostituzione placeholder
+    tpl_dir = backends_dir / "_template"
+    assert (tpl_dir / "profile.yaml").is_file()
+    assert (tpl_dir / "start.sh").is_file()
+    assert (tpl_dir / "start.ps1").is_file()
+    raw_tpl = (tpl_dir / "profile.yaml").read_text(encoding="utf-8")
+    rendered = raw_tpl.replace("__ENGINE_NAME__", "sample").replace("__ENGINE_UPPER__", "SAMPLE")
+    from app.backends.spec import BackendSpec
+
+    tpl_spec = BackendSpec.model_validate(yaml.safe_load(rendered))
+    assert tpl_spec.host in _LOOPBACK_HOSTS
+

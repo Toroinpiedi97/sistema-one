@@ -1,0 +1,62 @@
+name: strata
+display_name: "Strata (Multi-Vendor Consumer Engine)"
+description: "Motore locale multi-hardware per pack .strata e .gguf (NVIDIA, AMD, Intel, Apple)."
+launch_mode: script
+
+binary_name: strata
+extra_process_names:
+  - strata-engine
+  - strata_engine
+  - strata-device
+binary_env_var: STRATA_BIN
+fallback_runner_env_var: STRATA_SERVER_PY
+model_env_var: STRATA_MODEL
+config_env_var: STRATA_CONFIG
+api_key_env_var: LLAMA_API_KEY
+
+base_url: http://127.0.0.1:8081/v1
+health_url: http://127.0.0.1:8081/v1/models
+fallback_health_url: http://127.0.0.1:8081/health
+model_id: ${STRATA_ALIAS:-qwen4-35b-a3b}
+model_extensions:
+  - ".strata"
+  - ".gguf"
+num_ctx: 32768
+
+min_free_ram_gb: 16.0
+min_free_vram_gb: 8.5
+startup_timeout_s: 180
+connect_timeout_s: 5.0
+read_timeout_s: 300.0
+
+# Shutdown esplicito eseguito direttamente da engine.py e start.sh (affidabile anche su Windows sotto Job Object)
+stop_command:
+  - strata
+  - launch
+  - "--stop"
+stop_timeout_s: 15.0
+
+# Prefix-cache safe su Qwen4 (Strata terminal/serve/server.py):
+# - fixed_effort fisso per non invalidare il prefisso
+# - reasoning_budget_tokens: 0 = nessun cap (illimitato) in Strata
+reasoning:
+  mode: reasoning_budget_tokens
+  fixed_effort: "high"
+  levels:
+    trivial: 64
+    standard: 1024
+    worker_think: 2048
+    deep: 0
+  unlimited_value: 0
+  disabled_value: 64
+  sidecar:
+    reasoning_effort: "none"
+
+strip_extra_params:
+  - cache_prompt
+  - slot_id
+  - n_predict
+
+strip_history_think_blocks: true
+forward_session_header: true
+is_local: true

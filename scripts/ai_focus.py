@@ -22,9 +22,54 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
-from app.config import ConfigManager, OptimizerAction
+from app.backends.registry import (
+    apply_backend_to_router_config,
+    collect_all_backend_process_names,
+    load_backend_spec,
+)
+from app.config import ConfigManager, OptimizerAction, OptimizerConfig
 from app.security import resolve_admin_token
 from app.system.optimizer import ResourceOptimizer
+
+
+def _detect_running_engine_name() -> str | None:
+    env_eng = os.getenv("SYSROUTER_ENGINE", "").strip()
+    if env_eng:
+        return env_eng
+    pid_file = Path(os.getenv("SYSROUTER_RUNTIME_DIR") or str(_REPO_ROOT / ".runtime")) / "engine.pid"
+    if pid_file.is_file():
+        try:
+            data = json.loads(pid_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("engine"):
+                return str(data["engine"]).strip()
+        except Exception:
+            pass
+    return None
+
+
+def _resolve_optimizer_config(config_path: Path, engine_override: str | None) -> tuple[OptimizerConfig, str | None]:
+    mgr = ConfigManager(config_path)
+    cfg = mgr.current
+    chosen = (engine_override or _detect_running_engine_name() or "").strip() or None
+    if chosen:
+        spec = load_backend_spec(chosen)
+        cfg = apply_backend_to_router_config(cfg, spec)
+        return cfg.optimizer, spec.name
+
+    all_procs = collect_all_backend_process_names()
+    if all_procs:
+        existing_low = {p.lower() for p in cfg.optimizer.protected_processes}
+        extra = [p for p in all_procs if p.lower() not in existing_low]
+        if extra:
+            cfg = cfg.model_copy(
+                update={
+                    "optimizer": cfg.optimizer.model_copy(
+                        update={"protected_processes": [*cfg.optimizer.protected_processes, *extra]}
+                    )
+                }
+            )
+    active_name = mgr.active_backend.name if mgr.active_backend is not None else None
+    return cfg.optimizer, active_name
 
 
 def _auth_headers(explicit_token: str | None) -> dict[str, str]:
@@ -34,11 +79,12 @@ def _auth_headers(explicit_token: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-def _print_status(data: dict) -> None:
+def _print_status(data: dict, active_engine: str | None = None) -> None:
     gpu = data["gpu"]
     sys_info = data["system"]
     summary = data["summary"]
-    print(f"=== Sistema One — AI Focus Monitor ({data['platform']}) ===")
+    eng_tag = f" | engine={active_engine}" if active_engine else ""
+    print(f"=== Sistema One — AI Focus Monitor ({data['platform']}{eng_tag}) ===")
     if gpu["available"]:
         warn = " [VRAM BASSA!]" if gpu["below_recommended_free_vram"] else ""
         print(
@@ -80,6 +126,7 @@ def _print_status(data: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description="AI Focus Mode — Ottimizzatore GPU/CPU/RAM per Sistema One")
     parser.add_argument("--config", type=Path, default=Path("config.yaml"))
+    parser.add_argument("--engine", type=str, default=None, help="Backend attivo da proteggere/potenziare (da backends/)")
     parser.add_argument("--token", type=str, default=None, help="Bearer token admin (default: $SYSROUTER_ADMIN_TOKEN)")
     sub = parser.add_subparsers(dest="cmd", required=True)
 
@@ -95,11 +142,11 @@ def main() -> None:
     p_res.add_argument("--server", type=str, default=None, help="Delega al server Sistema One (altrimenti ripristina da disco)")
 
     args = parser.parse_args()
-    cfg = ConfigManager(args.config).current.optimizer
+    cfg, active_engine = _resolve_optimizer_config(args.config, args.engine)
 
     if args.cmd == "status":
         opt = ResourceOptimizer(state_path=cfg.state_file)
-        _print_status(opt.scan_resources(cfg))
+        _print_status(opt.scan_resources(cfg), active_engine=active_engine)
         return
 
     if args.cmd == "optimize":

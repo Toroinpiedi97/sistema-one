@@ -383,6 +383,8 @@ class RouterConfig(BaseModel):
     host: str = "127.0.0.1"
     port: int = 4000
     routing_mode: RoutingMode = RoutingMode.DUAL_TIER
+    active_backend: str | None = None
+    backends_dir: str = "backends"
     virtual_model_name: str = "sysrouter/auto"
     shadow_mode: bool = False
     sqlite_path: str = "sysrouter_telemetry.db"
@@ -413,6 +415,7 @@ class ConfigManager:
     def __init__(self, path: str | Path | None = None) -> None:
         resolved = path or os.getenv("SYSROUTER_CONFIG", "config.yaml")
         self._path = Path(resolved)
+        self._active_backend: Any = None
         self._config: RouterConfig = self._load()
 
     @property
@@ -423,12 +426,24 @@ class ConfigManager:
     def current(self) -> RouterConfig:
         return self._config
 
+    @property
+    def active_backend(self) -> Any:
+        return self._active_backend
+
     def _load(self) -> RouterConfig:
+        from app.backends.registry import apply_backend_to_router_config, resolve_active_backend
+
         raw = yaml.safe_load(self._path.read_text(encoding="utf-8"))
         expanded = _expand_env_vars(raw)
-        return RouterConfig.model_validate(expanded)
+        cfg = RouterConfig.model_validate(expanded)
+        spec = resolve_active_backend(cfg)
+        self._active_backend = spec
+        if spec is not None:
+            cfg = apply_backend_to_router_config(cfg, spec)
+        return cfg
 
     def reload(self) -> tuple[RouterConfig, RouterConfig]:
         old = self._config
         self._config = self._load()
         return old, self._config
+

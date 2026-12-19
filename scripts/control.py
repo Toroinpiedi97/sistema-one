@@ -14,7 +14,6 @@ import socket
 import subprocess
 import sys
 import threading
-import time
 import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
@@ -87,6 +86,10 @@ class RunRequest(BaseModel):
 
 class ThinkingToggleRequest(BaseModel):
     mode: str
+
+
+class EngineSelectRequest(BaseModel):
+    engine: str
 
 
 StepRunner = Callable[[RecipeStep, list[str], Callable[[str], None], threading.Event], int]
@@ -176,7 +179,7 @@ class JobRunner:
 
     def _default_run_step(
         self,
-        step: RecipeStep,
+        _step: RecipeStep,
         cmd: list[str],
         log_cb: Callable[[str], None],
         cancel_event: threading.Event,
@@ -507,6 +510,14 @@ def _render_webui_html(token: str) -> str:
       <div class="metrics" id="metrics">Caricamento stato...</div>
     </header>
 
+    <section id="sec-engine-wrap">
+      <h2>0. Motore di inferenza (backends/)</h2>
+      <div class="console" style="padding:12px 14px;">
+        <div class="think-controls" id="engine-selector" style="margin-top:0;"></div>
+        <div id="engine-hint" style="font-size:0.8rem; color: var(--muted); margin-top:6px;"></div>
+      </div>
+    </section>
+
     <section>
       <h2>1. Cosa vuoi fare adesso?</h2>
       <div class="grid" id="sec-now"></div>
@@ -578,8 +589,9 @@ def _render_webui_html(token: str) -> str:
     function renderMetrics(state) {{
       const box = document.getElementById("metrics");
       box.innerHTML = "";
+      const activeEngine = state.active_engine || "llamacpp";
       const enginePill = el("div", {{class: state.engine_running ? "pill on" : "pill off"}},
-        state.engine_running ? "Motore ATTIVO (:4000)" : "Motore FERMO");
+        state.engine_running ? `Motore ATTIVO (:4000 · ${{activeEngine}})` : `Motore FERMO (${{activeEngine}})`);
       const modelPill = el("div", {{class: state.active_variant_installed ? "pill on" : "pill warn"}},
         `Modello: ${{state.active_variant}} (${{state.active_variant_installed ? "pronto" : "non installato"}})`);
       const ramPill = el("div", {{class: "pill"}}, `RAM libera: ${{state.ram_free_gib}}/${{state.ram_total_gib}} GiB`);
@@ -614,6 +626,44 @@ def _render_webui_html(token: str) -> str:
       box.append(copyBtn);
     }}
 
+    function renderEngineSelector(state, job) {{
+      const wrap = document.getElementById("sec-engine-wrap");
+      const box = document.getElementById("engine-selector");
+      const hint = document.getElementById("engine-hint");
+      const engines = state.available_engines || [];
+      if (engines.length === 0) {{
+        wrap.style.display = "none";
+        return;
+      }}
+      wrap.style.display = "block";
+      box.innerHTML = "";
+      box.append(el("span", {{class: "label"}}, "Backend selezionato:"));
+      const active = state.active_engine || "llamacpp";
+      const busy = Boolean(state.engine_running) || Boolean(job && job.status === "running");
+      for (const eng of engines) {{
+        const isSelected = eng.name === active;
+        const statusDot = eng.binary_found ? "●" : "○";
+        const label = `${{statusDot}} ${{eng.display_name || eng.name}}`;
+        const btn = el("button", {{
+          class: "btn seg" + (isSelected ? " active" : ""),
+          type: "button",
+          title: `${{eng.binary_name}} · mode=${{eng.reasoning_mode}} · RAM>=${{eng.min_free_ram_gb}}GB`
+        }}, label);
+        btn.disabled = busy;
+        btn.onclick = () => selectEngine(eng.name);
+        box.append(btn);
+      }}
+      if (state.engine_running) {{
+        hint.textContent = `Motore "${{active}}" in esecuzione: arrestalo prima di cambiare backend (niente hot-swap VRAM).`;
+      }} else {{
+        const cur = engines.find(e => e.name === active);
+        const binMsg = cur && !cur.binary_found
+          ? ` Attenzione: binario "${{cur.binary_name}}" non trovato in PATH (imposta la relativa variabile env o installalo).`
+          : "";
+        hint.textContent = `Selezionato "${{active}}" (endpoint IDE invariato: ${{state.engine_url}}).${{binMsg}}`;
+      }}
+    }}
+
     function renderLiveTelemetry(state) {{
       const wrap = document.getElementById("sec-live-wrap");
       const live = state.live_telemetry;
@@ -628,6 +678,9 @@ def _render_webui_html(token: str) -> str:
       const thinkRatio = live.thinking_on_ratio !== null && live.thinking_on_ratio !== undefined
         ? ` (${{(live.thinking_on_ratio * 100).toFixed(0)}}% ON)`
         : "";
+      if (live.active_engine) {{
+        m.append(el("div", {{class: "pill on"}}, `Engine: ${{live.active_engine}}${{live.active_model ? " · " + live.active_model : ""}}`));
+      }}
       m.append(
         el("div", {{class: live.active_requests > 0 ? "pill on" : "pill"}}, `Richieste attive: ${{live.active_requests}}`),
         el("div", {{class: "pill"}}, `Ultimo TPS: ${{live.last_decode_tps ?? "n/d"}} tok/s`),
@@ -743,9 +796,26 @@ def _render_webui_html(token: str) -> str:
       const data = await resp.json();
       currentState = data.state;
       renderMetrics(data.state);
+      renderEngineSelector(data.state, data.job);
       renderLiveTelemetry(data.state);
       renderRecipes(data.recipes, data.job);
       renderJob(data.job);
+    }}
+
+    async function selectEngine(engineName) {{
+      const resp = await fetch("/api/engine", {{
+        method: "POST",
+        headers: {{
+          "Content-Type": "application/json",
+          "X-Omen-Token": OMEN_TOKEN
+        }},
+        body: JSON.stringify({{ engine: engineName }})
+      }});
+      if (!resp.ok) {{
+        const err = await resp.json().catch(() => ({{ detail: "Errore HTTP " + resp.status }}));
+        alert(err.detail || "Impossibile cambiare motore");
+      }}
+      await refresh();
     }}
 
     async function runRecipe(recipe) {{
@@ -816,9 +886,22 @@ def create_control_app(
 ) -> FastAPI:
     token = ui_token or secrets.token_urlsafe(32)
     job_runner = runner or JobRunner()
-    get_state = state_provider or (
-        lambda: get_system_state(preset_path, models_dir_override=models_dir_override)
-    )
+    selected_engine_box: dict[str, str | None] = {"engine": None}
+
+    def _get_state() -> dict[str, Any]:
+        if state_provider is not None:
+            st = dict(state_provider())
+            if selected_engine_box["engine"] and not st.get("engine_running"):
+                st["active_engine"] = selected_engine_box["engine"]
+                for e in st.get("available_engines") or []:
+                    if e.get("name") == selected_engine_box["engine"]:
+                        st["active_engine_launch_mode"] = e.get("launch_mode", "script")
+            return st
+        return get_system_state(
+            preset_path,
+            models_dir_override=models_dir_override,
+            selected_engine=selected_engine_box["engine"],
+        )
 
     def _default_set_thinking(mode: str, state: dict[str, Any]) -> dict[str, Any]:
         return set_router_thinking_mode(
@@ -839,7 +922,7 @@ def create_control_app(
     @app.get("/api/state")
     def api_state(request: Request) -> JSONResponse:
         _assert_loopback_and_csrf(request, token, require_token=False)
-        state = get_state()
+        state = _get_state()
         recipe_map = build_recipes_for_state(
             state,
             preset_path=preset_path,
@@ -858,10 +941,33 @@ def create_control_app(
         _assert_loopback_and_csrf(request, token, require_token=False)
         return JSONResponse(job_runner.snapshot())
 
+    @app.post("/api/engine")
+    def api_engine(body: EngineSelectRequest, request: Request) -> JSONResponse:
+        _assert_loopback_and_csrf(request, token, require_token=True)
+        state = _get_state()
+        if state.get("engine_running"):
+            raise HTTPException(
+                status_code=409,
+                detail="Impossibile cambiare motore mentre è attivo: esegui prima 'Spegni tutto'.",
+            )
+        chosen = str(body.engine or "").strip().lower()
+        available = {str(e["name"]) for e in (state.get("available_engines") or [])}
+        if not available:
+            from app.backends.registry import discover_backends
+
+            available = set(discover_backends().keys())
+        if chosen not in available:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Motore sconosciuto '{chosen}'. Disponibili: {', '.join(sorted(available))}",
+            )
+        selected_engine_box["engine"] = chosen
+        return JSONResponse({"active_engine": chosen})
+
     @app.post("/api/run")
     def api_run(body: RunRequest, request: Request) -> JSONResponse:
         _assert_loopback_and_csrf(request, token, require_token=True)
-        state = get_state()
+        state = _get_state()
         recipe_map = build_recipes_for_state(
             state,
             preset_path=preset_path,
@@ -887,7 +993,7 @@ def create_control_app(
         mode = str(body.mode or "").strip().lower()
         if mode not in {"auto", "on", "off"}:
             raise HTTPException(status_code=400, detail=f"Modalità thinking non valida: '{body.mode}' (auto | on | off)")
-        state = get_state()
+        state = _get_state()
         if not state.get("engine_running"):
             raise HTTPException(status_code=409, detail="Il motore non è attivo. Avvialo prima di cambiare Thinking.")
         try:
@@ -949,7 +1055,7 @@ def run_web_server(
     return 0
 
 
-def _default_cli_step_executor(step: RecipeStep, cmd: list[str]) -> int:
+def _default_cli_step_executor(_step: RecipeStep, cmd: list[str]) -> int:
     proc = subprocess.run(cmd, cwd=str(_REPO_ROOT), env=_utf8_subprocess_env())
     return int(proc.returncode)
 
@@ -998,22 +1104,31 @@ def run_cli_wizard(
     web_launcher: Callable[[], int] | None = None,
 ) -> int:
     executor = step_executor or _default_cli_step_executor
-    get_state = state_provider or (lambda: get_system_state(preset_path))
+    selected_engine: str | None = None
     launch_web = web_launcher or (lambda: run_web_server(preset_path))
 
+    def _read_state() -> dict[str, Any]:
+        if state_provider is not None:
+            st = dict(state_provider())
+            if selected_engine and not st.get("engine_running"):
+                st["active_engine"] = selected_engine
+            return st
+        return get_system_state(preset_path, selected_engine=selected_engine)
+
     while True:
-        state = get_state()
+        state = _read_state()
         recipe_map = build_recipes_for_state(state, preset_path=preset_path)
         running = bool(state.get("engine_running"))
         installed = bool(state.get("active_variant_installed"))
+        active_eng = str(state.get("active_engine") or "llamacpp")
 
         output_fn("\n==========================================")
         output_fn("   SISTEMA ONE · CONTROL CENTER GUIDATO")
         output_fn("==========================================")
         if running:
-            output_fn(f"Motore : ATTIVO  -> URL IDE: {state['engine_url']} (model: {state['model_name']})")
+            output_fn(f"Motore : ATTIVO [{active_eng}] -> URL IDE: {state['engine_url']} (model: {state['model_name']})")
         else:
-            output_fn("Motore : FERMO")
+            output_fn(f"Motore : FERMO  [selezionato: {active_eng}]")
         fit = state.get("model_fit")
         fit_str = f" · Fit: {fit.get('fit_text')} (KV {fit.get('kv_cache_gib')} GiB)" if isinstance(fit, dict) else ""
         output_fn(
@@ -1054,15 +1169,17 @@ def run_cli_wizard(
         rec_model = " (Consigliato ora)" if not installed else ""
 
         output_fn("\nCosa vuoi fare adesso?")
-        output_fn(f"  [1] Avvia per Coding quotidiano ({state['active_variant']}){rec_coding}")
+        output_fn(f"  [1] Avvia per Coding quotidiano ({active_eng} · {state['active_variant']}){rec_coding}")
         output_fn("  [2] Avvia con altro profilo (Prestazioni / Silenzioso)")
         output_fn(f"  [3] Spegni tutto e controlla che sia pulito{rec_stop}")
-        output_fn("  [4] Controllo pre-volo completo (doctor + SHA256)")
+        output_fn("  [4] Controllo pre-volo completo (doctor)")
         if running:
-            output_fn("  [5] Verifica velocità e stabilità (Bench + Soak) (Consigliato)")
+            output_fn("  [5] Verifica velocità, contratto e stabilità (Bench / Contract / Soak) (Consigliato)")
         else:
             output_fn("  [5] Trova impostazioni più veloci per questo PC (Auto-Tune)")
         output_fn(f"  [6] Installa o cambia modello GGUF{rec_model}")
+        if not running:
+            output_fn(f"  [E] Cambia motore di inferenza (attuale: {active_eng})")
         if running:
             output_fn("  [T] Cambia Thinking Qwen4 a caldo (Auto / Sempre ON / Sempre OFF)")
         output_fn("  [S] Stato dettagliato GPU / RAM / processi")
@@ -1081,6 +1198,33 @@ def run_cli_wizard(
 
         if choice == "w":
             launch_web()
+            continue
+
+        if choice == "e":
+            if running:
+                output_fn("Spegni prima il motore ([3]) per cambiare backend.")
+                continue
+            engines = state.get("available_engines") or []
+            if not engines:
+                output_fn("Nessun backend trovato in backends/.")
+                continue
+            output_fn("\nMotori disponibili in backends/:")
+            for idx, eng in enumerate(engines, start=1):
+                mark = " *" if eng["name"] == active_eng else ""
+                output_fn(f"  [{idx}] {eng['name']:12s} — {eng['display_name']}{mark}")
+            output_fn("  [0] Indietro")
+            try:
+                sub = input_fn("Motore: ").strip().lower()
+            except (EOFError, KeyboardInterrupt):
+                return 0
+            if sub.isdigit():
+                i_sel = int(sub)
+                if 1 <= i_sel <= len(engines):
+                    selected_engine = str(engines[i_sel - 1]["name"])
+                    output_fn(f"[OK] Motore selezionato: {selected_engine}")
+            elif any(e["name"] == sub for e in engines):
+                selected_engine = sub
+                output_fn(f"[OK] Motore selezionato: {selected_engine}")
             continue
 
         if choice == "t":
@@ -1180,10 +1324,11 @@ def run_cli_wizard(
             if running:
                 output_fn("\nQuale test live vuoi eseguire?")
                 output_fn("  [1] Test rapido (Benchmark + Soak 10 turni) (Consigliato)")
-                output_fn("  [2] Soak completo (60 turni)")
+                output_fn("  [2] Verifica contratto 4-tier + SSE + tool_calls")
+                output_fn("  [3] Soak completo (60 turni)")
                 output_fn("  [0] Indietro")
                 try:
-                    sub = input_fn("Test [1/2/0]: ").strip().lower()
+                    sub = input_fn("Test [1/2/3/0]: ").strip().lower()
                 except (EOFError, KeyboardInterrupt):
                     return 0
                 if sub == "1":
@@ -1195,6 +1340,14 @@ def run_cli_wizard(
                         step_executor=executor,
                     )
                 elif sub == "2":
+                    _execute_cli_recipe(
+                        recipe_map["verify_contract"],
+                        state,
+                        input_fn=input_fn,
+                        output_fn=output_fn,
+                        step_executor=executor,
+                    )
+                elif sub == "3":
                     _execute_cli_recipe(
                         recipe_map["soak_full"],
                         state,
@@ -1242,7 +1395,7 @@ def run_cli_wizard(
                 )
             continue
 
-        output_fn("Scelta non riconosciuta. Usa 1-6, S, W oppure 0.")
+        output_fn("Scelta non riconosciuta. Usa 1-6, E, S, W oppure 0.")
 
 
 def build_parser() -> argparse.ArgumentParser:

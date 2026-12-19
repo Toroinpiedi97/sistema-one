@@ -16,6 +16,8 @@ class LiveTelemetryRing:
         *,
         context_limit: int = 32768,
         thinking_override: str = "auto",
+        active_engine: str | None = None,
+        active_model: str | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._recent: collections.deque[dict[str, Any]] = collections.deque(maxlen=max(1, maxlen))
@@ -25,10 +27,17 @@ class LiveTelemetryRing:
         self._last_tps_diagnosis: list[str] = []
         self._context_limit = max(1, int(context_limit))
         self._thinking_override = str(thinking_override or "auto").lower()
+        self._active_engine = active_engine
+        self._active_model = active_model
 
     def set_context_limit(self, context_limit: int) -> None:
         with self._lock:
             self._context_limit = max(1, int(context_limit))
+
+    def set_backend_info(self, engine: str | None, model: str | None) -> None:
+        with self._lock:
+            self._active_engine = engine
+            self._active_model = model
 
     def set_thinking_override(self, mode: str) -> None:
         with self._lock:
@@ -59,6 +68,9 @@ class LiveTelemetryRing:
         complexity: str | None = None,
         low_tps_streak: int | None = None,
         tps_diagnosis: list[str] | None = None,
+        engine: str | None = None,
+        model: str | None = None,
+        finish_reason: str | None = None,
     ) -> None:
         ctx_tokens: int | None = None
         if prompt_tokens is not None or cache_tokens is not None or predicted_tokens is not None:
@@ -69,6 +81,9 @@ class LiveTelemetryRing:
             "req_id": str(request_id)[:8],
             "outcome": str(outcome),
             "tier": str(tier),
+            "engine": engine,
+            "model": model,
+            "finish_reason": finish_reason,
             "decode_tps": round(float(decode_tps), 2) if decode_tps is not None else None,
             "ttft_ms": round(float(ttft_ms), 1) if ttft_ms is not None else None,
             "cache_hit_ratio": round(float(cache_hit_ratio), 4) if cache_hit_ratio is not None else None,
@@ -84,6 +99,10 @@ class LiveTelemetryRing:
             self._active_requests = max(0, self._active_requests - 1)
             self._total_completed += 1
             self._recent.append(entry)
+            if engine:
+                self._active_engine = engine
+            if model:
+                self._active_model = model
             if low_tps_streak is not None:
                 self._low_tps_streak = int(low_tps_streak)
             if tps_diagnosis is not None:
@@ -108,6 +127,8 @@ class LiveTelemetryRing:
             diag = list(self._last_tps_diagnosis)
             ctx_limit = self._context_limit
             think_override = self._thinking_override
+            active_engine = self._active_engine
+            active_model = self._active_model
 
         non_sidecar = [it for it in items if not it.get("sidecar")]
         tps_vals = [it["decode_tps"] for it in non_sidecar if it.get("decode_tps") is not None]
@@ -129,9 +150,11 @@ class LiveTelemetryRing:
         )
 
         capped = items[-max(1, limit):] if limit > 0 else []
-        capped.reverse()  # Più recente prima
+        capped.reverse()
 
         return {
+            "active_engine": active_engine,
+            "active_model": active_model,
             "active_requests": active,
             "total_completed": total,
             "avg_decode_tps": avg_tps,
@@ -148,3 +171,4 @@ class LiveTelemetryRing:
             "last_tps_diagnosis": diag,
             "recent": capped,
         }
+
