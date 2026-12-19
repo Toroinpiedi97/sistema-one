@@ -1199,6 +1199,7 @@ def cmd_up(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         print(_tail_log(LOGS_DIR / "supervisor.log"), file=sys.stderr)
+        print(_tail_log(LOGS_DIR / "router.log"), file=sys.stderr)
         return 1
 
     pid_deadline = time.monotonic() + 5.0
